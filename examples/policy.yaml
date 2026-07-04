@@ -1,0 +1,12 @@
+version: 1
+rules:
+  - id: allow-read
+    effect: allow
+    reason: Quickstart example allows reading workspace files.
+    match:
+      tools: [file_read]
+  - id: approve-writes
+    effect: require_approval
+    reason: Quickstart example requires human approval before any write.
+    match:
+      categories: [write]

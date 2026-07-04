@@ -1,0 +1,12 @@
+{
+  "files": [],
+  "references": [
+    { "path": "./packages/core" },
+    { "path": "./packages/approval" },
+    { "path": "./packages/audit" },
+    { "path": "./packages/tool-router" },
+    { "path": "./packages/gateway" },
+    { "path": "./packages/secrets" },
+    { "path": "./packages/cli" }
+  ]
+}

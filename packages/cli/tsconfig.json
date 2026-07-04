@@ -1,0 +1,19 @@
+{
+  "extends": "../../tsconfig.base.json",
+  "compilerOptions": {
+    "composite": true,
+    "rootDir": "src",
+    "outDir": "dist",
+    "tsBuildInfoFile": "dist/.tsbuildinfo"
+  },
+  "references": [
+    { "path": "../audit" },
+    { "path": "../approval" },
+    { "path": "../core" },
+    { "path": "../gateway" },
+    { "path": "../policy" },
+    { "path": "../secrets" },
+    { "path": "../tool-router" }
+  ],
+  "include": ["src/**/*.ts"]
+}

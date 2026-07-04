@@ -1,0 +1,29 @@
+{
+  "compilerOptions": {
+    "target": "ES2022",
+    "module": "NodeNext",
+    "moduleResolution": "NodeNext",
+    "strict": true,
+    "noImplicitOverride": true,
+    "noUncheckedIndexedAccess": true,
+    "exactOptionalPropertyTypes": true,
+    "noImplicitReturns": true,
+    "noFallthroughCasesInSwitch": true,
+    "forceConsistentCasingInFileNames": true,
+    "skipLibCheck": true,
+    "baseUrl": ".",
+    "declaration": true,
+    "declarationMap": true,
+    "sourceMap": true,
+    "rootDir": ".",
+    "paths": {
+      "@archon/core": ["packages/core/src/index.ts"],
+      "@archon/approval": ["packages/approval/src/index.ts"],
+      "@archon/audit": ["packages/audit/src/index.ts"],
+      "@archon/policy": ["packages/policy/src/index.ts"],
+      "@archon/tool-router": ["packages/tool-router/src/index.ts"],
+      "@archon/gateway": ["packages/gateway/src/index.ts"],
+      "@archon/secrets": ["packages/secrets/src/index.ts"]
+    }
+  }
+}
