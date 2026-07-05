@@ -6,6 +6,36 @@ import { hashDiff, type ApprovalGatePort, type ApprovalRequestInput } from "@arc
 import type { ExecutionContext, ExecutionRing, PolicyDecisionStub, ToolResult } from "@archon/core";
 import type { SecretBroker } from "@archon/secrets";
 
+export { dlpPolicyDecision, scanContent } from "./dlp.js";
+export type { DlpFinding, DlpGateOptions, DlpScanResult } from "./dlp.js";
+export { createIntegrationTool, fetchIntegrationHttpClient } from "./integrations.js";
+export type {
+  CreateIntegrationToolOptions,
+  IntegrationAdapter,
+  IntegrationHttpClient,
+  IntegrationHttpRequest,
+  IntegrationHttpResponse
+} from "./integrations.js";
+export { createGitHubCreateIssueTool, createGitHubCreatePrTool, createGitHubTools } from "./integrations-github.js";
+export type { GitHubCreateIssueParams, GitHubCreatePrParams, GitHubIntegrationOptions } from "./integrations-github.js";
+export { createJiraCreateTicketTool, createJiraTools, createJiraTransitionTicketTool } from "./integrations-jira.js";
+export type { JiraCreateTicketParams, JiraIntegrationOptions, JiraTransitionTicketParams } from "./integrations-jira.js";
+export { createSlackAddReactionTool, createSlackSendMessageTool, createSlackTools, createSlackUploadFileTool } from "./integrations-slack.js";
+export type {
+  SlackAddReactionParams,
+  SlackIntegrationOptions,
+  SlackSendMessageParams,
+  SlackUploadFileParams
+} from "./integrations-slack.js";
+export { createMsTeamsSendApprovalCardTool, createMsTeamsSendMessageTool, createMsTeamsTools, MS_TEAMS_REQUIRED_SCOPES } from "./integrations-msteams.js";
+export type { MsTeamsIntegrationOptions, MsTeamsSendApprovalCardParams, MsTeamsSendMessageParams } from "./integrations-msteams.js";
+export { createGitLabCreateIssueTool, createGitLabCreateMrTool, createGitLabTools } from "./integrations-gitlab.js";
+export type { GitLabCreateIssueParams, GitLabCreateMrParams, GitLabIntegrationOptions } from "./integrations-gitlab.js";
+export { createChatSendMessageTool } from "./integrations-chat.js";
+export type { ChatConnectorOptions, ChatPlatform, ChatSendMessageParams } from "./integrations-chat.js";
+export { computeIntegrationMetrics, defaultIntegrationForTool } from "./integration-metrics.js";
+export type { ComputeIntegrationMetricsOptions, IntegrationMetrics } from "./integration-metrics.js";
+
 const execFileAsync = promisify(execFile);
 
 export type ToolCategory = "read" | "write" | "exec" | "network" | "integration" | "admin";
@@ -112,6 +142,19 @@ export class RateLimiter {
   }
 }
 
+/**
+ * Folds the agent's identity into an audit payload when the execution
+ * context carries one (W13-5). Kept inside `payload` rather than as a new
+ * top-level audit column so no store schema migration is required — every
+ * audit backend already persists arbitrary payload keys — while still
+ * guaranteeing that when an agent acts on a user's behalf, both `actorId`
+ * (the user) and `payload.agentId` (the agent) are recoverable from the
+ * same record (AR-03).
+ */
+function withAgentId(context: ExecutionContext, payload: Record<string, unknown>): Record<string, unknown> {
+  return context.agentId ? { ...payload, agentId: context.agentId } : payload;
+}
+
 export class ToolRegistry {
   private readonly tools = new Map<string, Tool>();
 
@@ -143,7 +186,7 @@ export class ToolRegistry {
         sessionId: context.sessionId,
         eventType: "tool_call_denied",
         actorId: context.userId,
-        payload: { tool: name, code: error.code, reason: error.message, policyDecision },
+        payload: withAgentId(context, { tool: name, code: error.code, reason: error.message, policyDecision }),
         timestamp: new Date()
       });
       return { ok: false, error };
@@ -168,7 +211,7 @@ export class ToolRegistry {
       sessionId: context.sessionId,
       eventType: "policy_decision",
       actorId: context.userId,
-      payload: { tool: name, ring: tool.defaultRing, decision: policyDecision },
+      payload: withAgentId(context, { tool: name, ring: tool.defaultRing, decision: policyDecision }),
       timestamp: new Date()
     });
 
@@ -185,12 +228,15 @@ export class ToolRegistry {
         sessionId: context.sessionId,
         eventType: "tool_call_denied",
         actorId: context.userId,
-        payload: { tool: name, ring: tool.defaultRing, code: error.code, reason: error.message, policyDecision },
+        payload: withAgentId(context, { tool: name, ring: tool.defaultRing, code: error.code, reason: error.message, policyDecision }),
         timestamp: new Date()
       });
       return { ok: false, error };
     }
 
+    if (context.isKilled?.()) {
+      return await denyKilled(name, tool.defaultRing, context, policyDecision);
+    }
     try {
       const value = await tool.execute(params, context);
       if (value.error) {
@@ -200,7 +246,7 @@ export class ToolRegistry {
         sessionId: context.sessionId,
         eventType: "tool_call_completed",
         actorId: context.userId,
-        payload: { tool: name, ring: tool.defaultRing, ok: !value.error, policyDecision },
+        payload: withAgentId(context, { tool: name, ring: tool.defaultRing, ok: !value.error, policyDecision, duration: value.metadata?.duration }),
         timestamp: new Date()
       });
       return { ok: true, value };
@@ -238,14 +284,14 @@ export class ToolRegistry {
         sessionId: context.sessionId,
         eventType: "approval_requested",
         actorId: context.userId,
-        payload: {
+        payload: withAgentId(context, {
           actionId: prepared.actionId,
           tool: name,
           description: prepared.description,
           diff: prepared.diff,
           diffHash: prepared.diffHash,
           policyDecisionId: policyDecision.id
-        },
+        }),
         timestamp: new Date()
       });
       const approval = this.approvalGate
@@ -269,7 +315,7 @@ export class ToolRegistry {
         sessionId: context.sessionId,
         eventType,
         actorId: approval.approverId,
-        payload: {
+        payload: withAgentId(context, {
           actionId: approval.actionId,
           tool: name,
           approverId: approval.approverId,
@@ -277,7 +323,7 @@ export class ToolRegistry {
           diffHash: approval.diffHash,
           policyDecisionId: approval.policyDecisionId,
           latencyMillis: approval.latencyMillis
-        },
+        }),
         timestamp: approval.decidedAt
       });
       if (approval.status !== "approved") {
@@ -289,7 +335,7 @@ export class ToolRegistry {
           sessionId: context.sessionId,
           eventType: "tool_call_denied",
           actorId: context.userId,
-          payload: { tool: name, ring: tool.defaultRing, code: error.code, reason: error.message, policyDecision },
+          payload: withAgentId(context, { tool: name, ring: tool.defaultRing, code: error.code, reason: error.message, policyDecision }),
           timestamp: new Date()
         });
         return { ok: false, error };
@@ -303,12 +349,15 @@ export class ToolRegistry {
           sessionId: context.sessionId,
           eventType: "tool_call_denied",
           actorId: context.userId,
-          payload: { tool: name, ring: tool.defaultRing, code: error.code, reason: error.message, policyDecision },
+          payload: withAgentId(context, { tool: name, ring: tool.defaultRing, code: error.code, reason: error.message, policyDecision }),
           timestamp: new Date()
         });
         return { ok: false, error };
       }
       currentParams = { ...prepared.applyParams, approvedDiffHash: approval.diffHash };
+      if (context.isKilled?.()) {
+        return await denyKilled(name, tool.defaultRing, context, policyDecision);
+      }
       const value = await tool.execute(currentParams, context);
       if (value.error?.code === "APPROVAL_STALE" && attempt === 0) {
         currentParams = params;
@@ -321,14 +370,16 @@ export class ToolRegistry {
         sessionId: context.sessionId,
         eventType: "tool_call_completed",
         actorId: context.userId,
-        payload: {
+        payload: withAgentId(context, {
           tool: name,
           ring: tool.defaultRing,
           ok: true,
           policyDecision,
           shownDiffHash: approval.diffHash,
-          appliedDiffHash: value.metadata?.diffHash
-        },
+          appliedDiffHash: value.metadata?.diffHash,
+          duration: value.metadata?.duration,
+          approvalLatencyMillis: approval.latencyMillis
+        }),
         timestamp: new Date()
       });
       return { ok: true, value };
@@ -347,11 +398,28 @@ export class ToolRegistry {
       sessionId: context.sessionId,
       eventType: "tool_call_denied",
       actorId: context.userId,
-      payload: { tool: name, ring, code: error.code, reason: error.message, policyDecision },
+      payload: withAgentId(context, { tool: name, ring, code: error.code, reason: error.message, policyDecision }),
       timestamp: new Date()
     });
     return { ok: false, error };
   }
+}
+
+async function denyKilled(
+  name: string,
+  ring: ExecutionRing,
+  context: ExecutionContext,
+  policyDecision: PolicyDecisionStub
+): Promise<ToolExecutionResult> {
+  const error = new ToolRouterError("SESSION_KILLED", "Session was killed before tool execution.");
+  await context.auditEmitter.emit({
+    sessionId: context.sessionId,
+    eventType: "tool_call_denied",
+    actorId: context.userId,
+    payload: withAgentId(context, { tool: name, ring, code: error.code, reason: error.message, policyDecision }),
+    timestamp: new Date()
+  });
+  return { ok: false, error };
 }
 
 interface FileReadParams {
@@ -538,8 +606,22 @@ function isApprovableTool(tool: Tool): tool is ApprovableTool {
   return "prepareApproval" in tool && typeof (tool as { prepareApproval?: unknown }).prepareApproval === "function";
 }
 
+/**
+ * Ring-2 actions must always pass an approval gate (P0-4), regardless of
+ * what an individual policy rule says — a policy bundle that grants a bare
+ * "allow" to a ring-2 tool (by misconfiguration or omission) must not be
+ * able to skip approval entirely. This originally only covered `category:
+ * "write"`; it now also covers `category: "integration"` (GitHub, Jira,
+ * Slack, MS Teams, GitLab, chat connectors — W14-1a-f), since those are
+ * ring-2 by design and carry the same "changes something outside the
+ * sandbox" risk profile as a file write.
+ */
 function requiresRing2WriteApproval(tool: Tool, policyDecision: PolicyDecisionStub): boolean {
-  return tool.category === "write" && tool.defaultRing === 2 && policyDecision.decision === "allow";
+  return (
+    (tool.category === "write" || tool.category === "integration") &&
+    tool.defaultRing === 2 &&
+    policyDecision.decision === "allow"
+  );
 }
 
 function isToolResult(value: unknown): value is ToolResult {

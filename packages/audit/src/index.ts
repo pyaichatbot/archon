@@ -1,73 +1,14 @@
-import { etc as edEtc, getPublicKey as edGetPublicKey, sign as edSign, utils as edUtils, verify as edVerify } from "@noble/ed25519";
-import { createHash } from "node:crypto";
 import { mkdir } from "node:fs/promises";
 import { createRequire } from "node:module";
 import { dirname } from "node:path";
 import type { AuditAppendInput, AuditEvent, AuditFilter, AuditStore, VerificationResult } from "@archon/core";
+import { canonicalize, hashEvent } from "./hashChain.js";
+import { Ed25519Signer, verifyEd25519, type Signer, type SigningAlgorithm } from "./signing.js";
 
-edEtc.sha512Sync = (...messages: Uint8Array[]): Uint8Array => {
-  const hash = createHash("sha512");
-  for (const message of messages) {
-    hash.update(message);
-  }
-  return new Uint8Array(hash.digest());
-};
-
-export type SigningAlgorithm = "ed25519";
-
-export interface Signer {
-  readonly keyId: string;
-  readonly alg: SigningAlgorithm;
-  readonly publicKeyHex: string;
-  sign(messageHex: string): string;
-}
-
-/**
- * Ed25519 signer for audit-event signatures.
- *
- * Local-mode groundwork only: the private key lives in process memory for the
- * lifetime of this instance. This is not the enterprise trust model — server
- * mode is expected to swap this for an HSM/KMS-backed signer (see ADR-004 and
- * SECURITY.md §4). Because a fresh instance mints a fresh key, a single audit
- * chain may legitimately carry more than one `key_id` across process restarts;
- * `verify()` resolves each event's public key independently by `key_id`.
- */
-export class Ed25519Signer implements Signer {
-  public readonly alg: SigningAlgorithm = "ed25519";
-  public readonly keyId: string;
-  public readonly publicKeyHex: string;
-
-  private constructor(
-    private readonly privateKey: Uint8Array,
-    publicKey: Uint8Array
-  ) {
-    this.publicKeyHex = Buffer.from(publicKey).toString("hex");
-    this.keyId = createHash("sha256").update(publicKey).digest("hex").slice(0, 16);
-  }
-
-  public static generate(): Ed25519Signer {
-    const privateKey = edUtils.randomPrivateKey();
-    const publicKey = edGetPublicKey(privateKey);
-    return new Ed25519Signer(privateKey, publicKey);
-  }
-
-  public sign(messageHex: string): string {
-    const signature = edSign(Buffer.from(messageHex, "hex"), this.privateKey);
-    return Buffer.from(signature).toString("hex");
-  }
-}
-
-export function verifyEd25519(publicKeyHex: string, messageHex: string, signatureHex: string): boolean {
-  try {
-    return edVerify(
-      Buffer.from(signatureHex, "hex"),
-      Buffer.from(messageHex, "hex"),
-      Buffer.from(publicKeyHex, "hex")
-    );
-  } catch {
-    return false;
-  }
-}
+export { Ed25519Signer, verifyEd25519 };
+export type { Signer, SigningAlgorithm };
+export { PostgresAuditStore } from "./postgres.js";
+export type { PgQueryable, PostgresAuditStoreOptions } from "./postgres.js";
 
 type SqlValue = string | number | null;
 type StatementSync = {
@@ -316,36 +257,6 @@ function toAuditEvent(row: AuditRow): AuditEvent {
   };
 }
 
-function hashEvent(fields: {
-  sessionId: string;
-  seq: number;
-  eventType: string;
-  actorId: string;
-  traceId: string | null;
-  payload: Record<string, unknown>;
-  prevHash: string;
-  timestamp: string;
-}): string {
-  return createHash("sha256").update(canonicalize(fields)).digest("hex");
-}
-
-function canonicalize(value: unknown): string {
-  if (value === undefined) {
-    return "null";
-  }
-  if (value === null || typeof value !== "object") {
-    return JSON.stringify(value);
-  }
-  if (Array.isArray(value)) {
-    return `[${value.map((entry) => canonicalize(entry)).join(",")}]`;
-  }
-  const record = value as Record<string, unknown>;
-  return `{${Object.keys(record)
-    .sort()
-    .map((key) => `${JSON.stringify(key)}:${canonicalize(record[key])}`)
-    .join(",")}}`;
-}
-
 /**
  * Terminal-format replay renderer (W4-5). Renders prompts, policy decisions,
  * tool calls, and approvals from an audit chain in append order. HTML/JSON
@@ -354,8 +265,51 @@ function canonicalize(value: unknown): string {
 export function renderReplay(events: AuditEvent[]): string[] {
   return events.map((event) => {
     const prefix = `[${String(event.seq)}] ${event.timestamp.toISOString()}`;
-    return `${prefix} ${renderReplayLine(event)}`;
+    return `${prefix} ${renderReplayLine(redactEvent(event))}`;
   });
+}
+
+export interface ReplayJsonDocument {
+  sessionId: string | undefined;
+  format: "json";
+  generatedAt: string;
+  events: Array<Omit<AuditEvent, "timestamp"> & { timestamp: string }>;
+}
+
+export function renderReplayJson(events: AuditEvent[], generatedAt = new Date()): ReplayJsonDocument {
+  return {
+    sessionId: events[0]?.sessionId,
+    format: "json",
+    generatedAt: generatedAt.toISOString(),
+    events: events.map((event) => {
+      const redacted = redactEvent(event);
+      return { ...redacted, timestamp: redacted.timestamp.toISOString() };
+    })
+  };
+}
+
+export function renderReplayDocument(events: AuditEvent[], generatedAt = new Date()): string {
+  const replay = renderReplayJson(events, generatedAt);
+  const lines = renderReplay(events);
+  return `<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Archon Replay ${escapeHtml(replay.sessionId ?? "unknown")}</title>
+  <style>
+    body { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; margin: 2rem; color: #17202a; background: #f8fafc; }
+    main { max-width: 1100px; margin: 0 auto; }
+    pre { white-space: pre-wrap; background: #ffffff; border: 1px solid #d8dee9; padding: 1rem; border-radius: 6px; }
+  </style>
+</head>
+<body>
+  <main>
+    <h1>Archon Session Replay</h1>
+    <p>Session: ${escapeHtml(replay.sessionId ?? "unknown")} Generated: ${escapeHtml(replay.generatedAt)}</p>
+    <pre>${escapeHtml(lines.join("\n"))}</pre>
+  </main>
+</body>
+</html>`;
 }
 
 function displayValue(value: unknown, fallback = ""): string {
@@ -401,6 +355,38 @@ function renderReplayLine(event: AuditEvent): string {
     default:
       return `${event.eventType.toUpperCase()} ${event.actorId} ${canonicalize(payload)}`;
   }
+}
+
+function redactEvent(event: AuditEvent): AuditEvent {
+  return {
+    ...event,
+    payload: redactValue(event.payload) as Record<string, unknown>
+  };
+}
+
+function redactValue(value: unknown): unknown {
+  if (typeof value === "string") {
+    return value
+      .replace(/sk-[A-Za-z0-9_-]+/gu, "[REDACTED]")
+      .replace(/(api[_-]?key\s*=\s*)[^\s"']+/giu, "$1[REDACTED]")
+      .replace(/(token\s+)[A-Za-z0-9._-]+/giu, "$1[REDACTED]");
+  }
+  if (Array.isArray(value)) {
+    return value.map((entry) => redactValue(entry));
+  }
+  if (isRecord(value)) {
+    return Object.fromEntries(Object.entries(value).map(([key, entry]) => [key, redactValue(entry)]));
+  }
+  return value;
+}
+
+function escapeHtml(value: string): string {
+  return value
+    .replaceAll("&", "&amp;")
+    .replaceAll("<", "&lt;")
+    .replaceAll(">", "&gt;")
+    .replaceAll('"', "&quot;")
+    .replaceAll("'", "&#39;");
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {

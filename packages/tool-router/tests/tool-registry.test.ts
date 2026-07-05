@@ -90,6 +90,19 @@ describe("ToolRegistry", () => {
     expect(result.value.metadata).toMatchObject({ path: join(workdir, "README.md") });
   });
 
+  test("emits tool_call_completed with the tool's reported duration (W14-6 telemetry)", async () => {
+    emittedEvents.length = 0;
+    const workdir = await mkdtemp(join(tmpdir(), "archon-tool-"));
+    await writeFile(join(workdir, "README.md"), "hello archon", "utf8");
+    const registry = new ToolRegistry([createFileReadTool()], allowPolicyEngine);
+
+    await registry.execute("file_read", { path: "README.md" }, { ...context, workdir });
+
+    const completed = emittedEvents.find((event) => event.eventType === "tool_call_completed");
+    expect(completed?.payload).toMatchObject({ tool: "file_read" });
+    expect(typeof (completed?.payload as { duration?: unknown } | undefined)?.duration).toBe("number");
+  });
+
   test("blocks file_read path traversal", async () => {
     const workdir = await mkdtemp(join(tmpdir(), "archon-tool-"));
     const outside = join(tmpdir(), "archon-outside.txt");

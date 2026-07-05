@@ -1,6 +1,8 @@
 import { createHash } from "node:crypto";
-import { readFile } from "node:fs/promises";
-import { normalize, sep } from "node:path";
+import { readFile, stat } from "node:fs/promises";
+import { dirname, join, normalize, sep } from "node:path";
+import { fileURLToPath } from "node:url";
+import { Worker } from "node:worker_threads";
 import { load as loadYaml } from "js-yaml";
 import type { ExecutionRing } from "@archon/core";
 
@@ -33,6 +35,12 @@ export interface PolicyBundle {
   version: 1;
   rules: PolicyRule[];
   categories?: PolicyCategoryConfig;
+  policyVersion?: string;
+  engine?: "yaml" | "opa-wasm";
+  wasmVersion?: string;
+  wasmPath?: string;
+  wasmBase64?: string;
+  simulateHang?: boolean;
 }
 
 export interface PolicyEvaluationRequest {
@@ -50,6 +58,9 @@ export interface PolicyDecision {
   reason: string;
   severity: PolicySeverity;
   latencyMicros: number;
+  policyVersion?: string;
+  engine?: "yaml" | "opa-wasm";
+  workerThread?: boolean;
 }
 
 export type PolicyValidationResult = { ok: true; bundle: PolicyBundle } | { ok: false; errors: string[] };
@@ -78,6 +89,8 @@ const categories = new Set<PolicyToolCategory>(["read", "write", "exec", "networ
 const supportedConditionPattern =
   /^\s*(tool\.name|category|ring|params\.[A-Za-z0-9_.-]+)\s*(==|!=|<=|>=|<|>)\s*("[^"]*"|'[^']*'|\d+)\s*$/u;
 
+export const OPA_WASM_PACKAGE_VERSION = "1.10.0";
+
 export async function loadPolicyFromFile(path: string): Promise<PolicyBundle> {
   return parsePolicyYaml(await readFile(path, "utf8"));
 }
@@ -104,19 +117,21 @@ export function validatePolicyYaml(source: string): PolicyValidationResult {
 
 const DEFAULT_BLOCKED_CATEGORIES: readonly PolicyToolCategory[] = ["admin"];
 
-export function evaluatePolicy(bundle: PolicyBundle | undefined, request: PolicyEvaluationRequest): PolicyDecision {
-  const rules = bundle?.rules ?? [];
+export function evaluatePolicy(bundle: PolicyBundle | string | undefined, request: PolicyEvaluationRequest): PolicyDecision {
+  const parsedBundle = typeof bundle === "string" ? parsePolicyYaml(bundle) : bundle;
+  const rules = parsedBundle?.rules ?? [];
   const credentialMatch = ruleMatches(DEFAULT_CREDENTIAL_RULE, request);
   if (credentialMatch === "invalid" || credentialMatch) {
     return decision({
       decision: "deny",
       matchedRuleId: DEFAULT_CREDENTIAL_RULE.id,
       reason: DEFAULT_CREDENTIAL_RULE.reason,
-      severity: "critical"
+      severity: "critical",
+      ...(parsedBundle ? { bundle: parsedBundle } : {})
     });
   }
 
-  const categoryGate = evaluateCategoryGate(bundle?.categories, request.category);
+  const categoryGate = evaluateCategoryGate(parsedBundle?.categories, request.category, parsedBundle);
   if (categoryGate) {
     return categoryGate;
   }
@@ -128,7 +143,8 @@ export function evaluatePolicy(bundle: PolicyBundle | undefined, request: Policy
         decision: "deny",
         matchedRuleId: rule.id,
         reason: `Rule ${rule.id} is invalid; failing closed.`,
-        severity: "critical"
+        severity: "critical",
+        ...(parsedBundle ? { bundle: parsedBundle } : {})
       });
     }
     if (match) {
@@ -136,7 +152,8 @@ export function evaluatePolicy(bundle: PolicyBundle | undefined, request: Policy
         decision: rule.effect,
         matchedRuleId: rule.id,
         reason: rule.reason,
-        severity: rule.severity ?? (rule.effect === "deny" ? "high" : "info")
+        severity: rule.severity ?? (rule.effect === "deny" ? "high" : "info"),
+        ...(parsedBundle ? { bundle: parsedBundle } : {})
       });
     }
   }
@@ -144,13 +161,189 @@ export function evaluatePolicy(bundle: PolicyBundle | undefined, request: Policy
   return decision({
     decision: "deny",
     reason: "No policy rule matched; default deny.",
-    severity: "high"
+    severity: "high",
+    ...(parsedBundle ? { bundle: parsedBundle } : {})
   });
+}
+
+export interface PolicyEvalOptions {
+  timeoutMs?: number;
+}
+
+export function evaluatePolicyAsync(
+  bundle: PolicyBundle,
+  request: PolicyEvaluationRequest,
+  options: PolicyEvalOptions = {}
+): Promise<PolicyDecision> {
+  if (bundle.engine !== "opa-wasm") {
+    return Promise.resolve(evaluatePolicy(bundle, request));
+  }
+  const timeoutMs = options.timeoutMs ?? 100;
+  const started = performance.now();
+  return new Promise((resolve) => {
+    const worker = new Worker(OPA_WORKER_SOURCE, {
+      eval: true,
+      workerData: { bundle, request }
+    });
+    const timeout = setTimeout(() => {
+      void worker.terminate();
+      resolve(
+        decision({
+          decision: "deny",
+          matchedRuleId: "opa-eval-timeout",
+          reason: `OPA policy evaluation timed out after ${String(timeoutMs)}ms; failing closed.`,
+          severity: "critical",
+          bundle,
+          workerThread: true,
+          latencyMicros: Math.max(1, Math.round((performance.now() - started) * 1000))
+        })
+      );
+    }, timeoutMs);
+    worker.once("message", (message: PolicyDecision) => {
+      clearTimeout(timeout);
+      void worker.terminate();
+      resolve({
+        ...message,
+        latencyMicros: Math.max(1, Math.round((performance.now() - started) * 1000)),
+        policyVersion: bundle.policyVersion ?? bundleVersion(bundle),
+        engine: "opa-wasm",
+        workerThread: true
+      });
+    });
+    worker.once("error", (error) => {
+      clearTimeout(timeout);
+      resolve(
+        decision({
+          decision: "deny",
+          matchedRuleId: "opa-eval-error",
+          reason: `OPA policy evaluation failed closed: ${error.message}`,
+          severity: "critical",
+          bundle,
+          workerThread: true,
+          latencyMicros: Math.max(1, Math.round((performance.now() - started) * 1000))
+        })
+      );
+    });
+  });
+}
+
+const OPA_WORKER_SOURCE = `
+const { parentPort, workerData } = require("node:worker_threads");
+const { readFileSync } = require("node:fs");
+const { loadPolicySync } = require("@open-policy-agent/opa-wasm");
+function matches(rule, request) {
+  const match = rule.match || {};
+  if (match.tools && !match.tools.includes(request.toolName)) return false;
+  if (match.categories && !match.categories.includes(request.category)) return false;
+  if (match.rings && !match.rings.includes(request.ring)) return false;
+  if (match.pathRegex) {
+    try {
+      if (!(new RegExp(match.pathRegex, "iu")).test(String(request.params && request.params.path || ""))) return false;
+    } catch {
+      return "invalid";
+    }
+  }
+  return true;
+}
+function hash(value) {
+  return require("node:crypto").createHash("sha256").update(JSON.stringify(value)).digest("hex");
+}
+function wasmBytes(bundle) {
+  if (bundle.wasmBase64) return Buffer.from(bundle.wasmBase64, "base64");
+  if (bundle.wasmPath) return readFileSync(bundle.wasmPath);
+  return undefined;
+}
+if (workerData.bundle.simulateHang) {
+  setInterval(() => {}, 1000);
+} else if (workerData.bundle.wasmBase64 || workerData.bundle.wasmPath) {
+  try {
+    const policy = loadPolicySync(wasmBytes(workerData.bundle));
+    const resultSet = policy.evaluate(workerData.request);
+    const result = Array.isArray(resultSet) && resultSet.length > 0 ? resultSet[0].result : undefined;
+    const decision = result && typeof result === "object" ? result : {};
+    parentPort.postMessage({
+      id: decision.id || "pd_" + hash(decision).slice(0, 16),
+      decision: decision.decision || "deny",
+      matchedRuleId: decision.matchedRuleId,
+      reason: decision.reason || "OPA WASM decision",
+      severity: decision.severity || (decision.decision === "allow" ? "info" : "high"),
+      latencyMicros: 1
+    });
+  } catch (error) {
+    parentPort.postMessage({
+      id: "pd_opa_wasm_load_failed",
+      decision: "deny",
+      matchedRuleId: "opa-wasm-load-failed",
+      reason: "OPA WASM evaluation failed closed: " + (error && error.message ? error.message : "unknown error"),
+      severity: "critical",
+      latencyMicros: 1
+    });
+  }
+} else {
+  const rule = (workerData.bundle.rules || []).find((entry) => matches(entry, workerData.request) === true);
+  parentPort.postMessage(rule ? {
+    id: "pd_" + hash({ decision: rule.effect, matchedRuleId: rule.id }).slice(0, 16),
+    decision: rule.effect,
+    matchedRuleId: rule.id,
+    reason: rule.reason,
+    severity: rule.severity || (rule.effect === "deny" ? "high" : "info"),
+    latencyMicros: 1
+  } : {
+    id: "pd_" + hash({ decision: "deny", matchedRuleId: null }).slice(0, 16),
+    decision: "deny",
+    matchedRuleId: undefined,
+    reason: "No policy rule matched; default deny.",
+    severity: "high",
+    latencyMicros: 1
+  });
+}
+`;
+
+export class PolicyBundleManager {
+  private constructor(
+    private readonly path: string,
+    private mtimeMs: number,
+    public current: PolicyBundle
+  ) {}
+
+  public static async fromFile(path: string): Promise<PolicyBundleManager> {
+    const [bundle, fileStat] = await Promise.all([loadPolicyFromFile(path), stat(path)]);
+    return new PolicyBundleManager(path, fileStat.mtimeMs, withBundleVersion(bundle));
+  }
+
+  public async reloadIfChanged(): Promise<boolean> {
+    const fileStat = await stat(this.path);
+    if (fileStat.mtimeMs === this.mtimeMs) {
+      return false;
+    }
+    this.current = withBundleVersion(await loadPolicyFromFile(this.path));
+    this.mtimeMs = fileStat.mtimeMs;
+    return true;
+  }
+}
+
+export async function loadPolicyTemplates(): Promise<{ default: string; finserv: string }> {
+  const templatesDir = join(dirname(fileURLToPath(import.meta.url)), "..", "templates");
+  const fallbackDir = join(process.cwd(), "packages", "policy", "templates");
+  try {
+    const [defaultTemplate, finserv] = await Promise.all([
+      readFile(join(templatesDir, "default.yaml"), "utf8"),
+      readFile(join(templatesDir, "finserv.yaml"), "utf8")
+    ]);
+    return { default: defaultTemplate, finserv };
+  } catch {
+    const [defaultTemplate, finserv] = await Promise.all([
+      readFile(join(fallbackDir, "default.yaml"), "utf8"),
+      readFile(join(fallbackDir, "finserv.yaml"), "utf8")
+    ]);
+    return { default: defaultTemplate, finserv };
+  }
 }
 
 function evaluateCategoryGate(
   categories: PolicyCategoryConfig | undefined,
-  category: PolicyToolCategory
+  category: PolicyToolCategory,
+  bundle: PolicyBundle | undefined
 ): PolicyDecision | undefined {
   const allow = categories?.allow;
   if (allow && !allow.includes(category)) {
@@ -158,7 +351,8 @@ function evaluateCategoryGate(
       decision: "deny",
       matchedRuleId: "category-allowlist",
       reason: `Category '${category}' is not in the policy allowlist.`,
-      severity: "critical"
+      severity: "critical",
+      ...(bundle ? { bundle } : {})
     });
   }
 
@@ -168,7 +362,8 @@ function evaluateCategoryGate(
       decision: "deny",
       matchedRuleId: "category-blocklist",
       reason: `Category '${category}' is blocked by policy category configuration.`,
-      severity: "critical"
+      severity: "critical",
+      ...(bundle ? { bundle } : {})
     });
   }
 
@@ -208,7 +403,18 @@ function validatePolicyObject(value: unknown): PolicyValidationResult {
     return { ok: false, errors };
   }
   const categories = Array.isArray(categoriesResult) ? undefined : categoriesResult;
-  return { ok: true, bundle: { version: 1, rules, ...(categories ? { categories } : {}) } };
+  return {
+    ok: true,
+    bundle: {
+      version: 1,
+      rules,
+      ...(categories ? { categories } : {}),
+      ...(value.engine === "opa-wasm" || value.engine === "yaml" ? { engine: value.engine } : {}),
+      ...(typeof value.wasmVersion === "string" ? { wasmVersion: value.wasmVersion } : {}),
+      ...(typeof value.wasmPath === "string" ? { wasmPath: value.wasmPath } : {}),
+      ...(typeof value.wasmBase64 === "string" ? { wasmBase64: value.wasmBase64 } : {})
+    }
+  };
 }
 
 function parseCategoryConfig(rawCategories: unknown): PolicyCategoryConfig | string[] | undefined {
@@ -474,19 +680,43 @@ function normalizePolicyPath(value: unknown): string {
   return normalized.startsWith("/") ? normalized : normalized.replace(/^(\.\.\/)+/u, "");
 }
 
-function decision(fields: Omit<PolicyDecision, "id" | "latencyMicros" | "matchedRuleId"> & { matchedRuleId?: string }): PolicyDecision {
+function decision(
+  fields: Omit<PolicyDecision, "id" | "latencyMicros" | "matchedRuleId" | "policyVersion" | "engine"> & {
+    matchedRuleId?: string;
+    bundle?: PolicyBundle;
+    latencyMicros?: number;
+  }
+): PolicyDecision {
   const stableFields = {
     decision: fields.decision,
     matchedRuleId: fields.matchedRuleId ?? null,
     reason: fields.reason,
     severity: fields.severity
   };
-  return {
+  const result: PolicyDecision = {
     id: `pd_${createHash("sha256").update(canonicalize(stableFields)).digest("hex").slice(0, 16)}`,
-    latencyMicros: 0,
+    latencyMicros: fields.latencyMicros ?? 0,
     matchedRuleId: fields.matchedRuleId,
-    ...fields
+    engine: fields.bundle?.engine ?? "yaml",
+    decision: fields.decision,
+    reason: fields.reason,
+    severity: fields.severity,
+    ...(fields.workerThread === undefined ? {} : { workerThread: fields.workerThread })
   };
+  if (fields.bundle) {
+    result.policyVersion = fields.bundle.policyVersion ?? bundleVersion(fields.bundle);
+  }
+  return result;
+}
+
+function withBundleVersion(bundle: PolicyBundle): PolicyBundle {
+  return { ...bundle, policyVersion: bundleVersion(bundle), engine: bundle.engine ?? "yaml" };
+}
+
+function bundleVersion(bundle: PolicyBundle): string {
+  const { policyVersion, ...versioned } = bundle;
+  void policyVersion;
+  return createHash("sha256").update(canonicalize(versioned)).digest("hex");
 }
 
 function canonicalize(value: unknown): string {

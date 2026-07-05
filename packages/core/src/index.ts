@@ -67,7 +67,11 @@ export type AuditEventType =
   | "verification_passed"
   | "verification_failed"
   | "git_commit"
-  | "pr_created";
+  | "pr_created"
+  | "mcp_server_connected"
+  | "mcp_server_connection_refused"
+  | "mcp_tool_imported"
+  | "mcp_tool_description_changed";
 
 export interface AuditEvent {
   id: string;
@@ -119,6 +123,9 @@ export interface PolicyDecisionStub {
   reason: string;
   severity: "info" | "low" | "medium" | "high" | "critical";
   latencyMicros: number;
+  policyVersion?: string;
+  engine?: string;
+  workerThread?: boolean;
 }
 
 export interface ExecutionContext {
@@ -126,6 +133,15 @@ export interface ExecutionContext {
   userId: string;
   workdir: string;
   auditEmitter: AuditEmitter;
+  isKilled?: () => boolean;
+  /**
+   * Distinct identity of the agent acting on the user's behalf (W13-5).
+   * Optional and additive so existing single-identity callers keep working;
+   * when present, audit consumers can attribute an action to both the human
+   * (`userId`) and the agent (`agentId`) instead of collapsing them into one
+   * actor, which is required for enterprise audit trails (AR-03).
+   */
+  agentId?: string;
 }
 
 export interface ToolResult {
@@ -170,7 +186,20 @@ export interface AgentSessionRuntime {
   pause(sessionId: string): Promise<void>;
   resume(sessionId: string): Promise<Session>;
   terminate(sessionId: string, reason: string): Promise<void>;
+  kill(sessionId: string, options: KillSessionOptions): Promise<Session>;
   getSession(sessionId: string): Promise<Session>;
+}
+
+export interface CompensationResult {
+  action: string;
+  status: "completed" | "failed";
+  detail?: string;
+}
+
+export interface KillSessionOptions {
+  actorId: string;
+  reason: string;
+  compensate?: () => Promise<CompensationResult[]>;
 }
 
 const allowedTransitions: ReadonlyMap<SessionStatus, ReadonlySet<SessionStatus>> = new Map([
@@ -230,6 +259,40 @@ export class InMemoryAgentSessionRuntime implements AgentSessionRuntime {
     const session = await this.transition(sessionId, "terminated");
     session.metadata = { ...session.metadata, terminationReason: reason };
     this.sessions.set(session.id, session);
+  }
+
+  public async kill(sessionId: string, options: KillSessionOptions): Promise<Session> {
+    const before = await this.getSession(sessionId);
+    if (before.status !== "active" && before.status !== "paused") {
+      throw new InvalidSessionTransitionError(before.status, "terminated");
+    }
+    const killed = await this.transition(sessionId, "terminated");
+    let compensation: CompensationResult[] = [];
+    if (options.compensate) {
+      try {
+        compensation = await options.compensate();
+      } catch (error) {
+        compensation = [
+          {
+            action: "compensation",
+            status: "failed",
+            detail: error instanceof Error ? error.message : "Unknown compensation failure"
+          }
+        ];
+      }
+    }
+    const updated: Session = {
+      ...killed,
+      metadata: {
+        ...killed.metadata,
+        terminationReason: "kill_switch",
+        killedBy: options.actorId,
+        killReason: options.reason,
+        compensation
+      }
+    };
+    this.sessions.set(sessionId, updated);
+    return cloneSession(updated);
   }
 
   public async archive(sessionId: string): Promise<Session> {

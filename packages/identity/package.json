@@ -1,0 +1,14 @@
+{
+  "name": "@archon/identity",
+  "version": "0.1.0",
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "scripts": {
+    "build": "tsc -b"
+  },
+  "dependencies": {
+    "@archon/core": "0.1.0",
+    "@archon/policy": "0.1.0"
+  }
+}

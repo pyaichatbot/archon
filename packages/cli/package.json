@@ -1,6 +1,6 @@
 {
   "name": "@archon/cli",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "type": "module",
   "bin": {
     "archon": "./dist/index.js"
@@ -15,9 +15,14 @@
     "@archon/approval": "0.1.0",
     "@archon/core": "0.1.0",
     "@archon/gateway": "0.1.0",
+    "@archon/identity": "0.1.0",
     "@archon/policy": "0.1.0",
     "@archon/secrets": "0.1.0",
-    "@archon/tool-router": "0.1.0"
+    "@archon/server": "0.1.0",
+    "@archon/skills": "0.1.0",
+    "@archon/telemetry": "0.1.0",
+    "@archon/tool-router": "0.1.0",
+    "@archon/workflow": "0.1.0"
   },
   "devDependencies": {
     "esbuild": "^0.28.1"

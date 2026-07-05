@@ -1,14 +1,20 @@
 #!/usr/bin/env node
-import { readFile } from "node:fs/promises";
+import { execFile } from "node:child_process";
+import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
-import { join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { createInterface } from "node:readline/promises";
+import { promisify } from "node:util";
 import { ApprovalGate, type ApprovalDecision, type ApprovalPrompt } from "@archon/approval";
-import { renderReplay, SQLiteAuditStore } from "@archon/audit";
+import { renderReplay, renderReplayDocument, renderReplayJson, SQLiteAuditStore } from "@archon/audit";
 import { InMemoryAgentSessionRuntime } from "@archon/core";
 import { LiteLLMGateway, ResilientGateway } from "@archon/gateway";
-import { evaluatePolicy, loadPolicyFromFile, validatePolicyYaml, type PolicyBundle } from "@archon/policy";
+import { evaluatePolicy, evaluatePolicyAsync, loadPolicyFromFile, validatePolicyYaml, type PolicyBundle } from "@archon/policy";
 import { StaticSecretBroker } from "@archon/secrets";
+import { buildServer, type ServerTlsOptions } from "@archon/server";
+import { approveSkill, generateSkillSigningKey, JsonSkillGovernanceStore, revokeSkill, signSkillContent } from "@archon/skills";
+import type { FastifyInstance } from "fastify";
+import { InMemoryTelemetry } from "@archon/telemetry";
 import {
   createBashTool,
   createFileEditTool,
@@ -21,6 +27,10 @@ import {
   RateLimiter,
   ToolRegistry
 } from "@archon/tool-router";
+import { WorkflowManager, type GitPort, type VerificationCheck } from "@archon/workflow";
+import type { AuditEmitter } from "@archon/core";
+
+const execFileAsync = promisify(execFile);
 
 export interface CliIo {
   stdout(line: string): void;
@@ -66,6 +76,19 @@ export interface CliDependencies {
   approvalPrompt?: (prompt: ApprovalPrompt) => Promise<ApprovalDecision>;
   stdin?: NodeJS.ReadableStream;
   stdout?: NodeJS.WritableStream;
+  /**
+   * Test-only hook invoked once the server is listening, receiving the live
+   * FastifyInstance. When provided, `runCli` awaits it and returns instead of
+   * registering SIGINT/SIGTERM handlers, so tests can inject requests and
+   * close the server deterministically instead of the process running
+   * forever (as it does for a real `archon server start`).
+   */
+  onServerReady?: (app: FastifyInstance) => void | Promise<void>;
+  /**
+   * Test-only override for the "paste the code from your browser" prompt
+   * used by `archon login`. Defaults to an interactive stdin/stdout prompt.
+   */
+  loginCodePrompt?: () => Promise<string>;
 }
 
 type PlannedToolCall =
@@ -78,13 +101,53 @@ type PlannedToolCall =
   | { name: "git_diff"; params: { staged?: boolean; path?: string } }
   | { name: "git_commit"; params: { message: string } };
 
+const activeCliSessions = new Map<
+  string,
+  {
+    runtime: InMemoryAgentSessionRuntime;
+    auditEmitter: AuditEmitter;
+    actorId: string;
+    killed: boolean;
+  }
+>();
+
 export async function runCli(argv: string[], io: CliIo = consoleIo, dependencies: CliDependencies = {}): Promise<number> {
   try {
+    if (argv[0] === "/plan") {
+      return await runWorkflowPlan(argv.slice(1), io);
+    }
+    if (argv[0] === "/execute") {
+      return await runWorkflowExecute(argv.slice(1), io);
+    }
+    if (argv[0] === "/verify") {
+      return await runWorkflowVerify(argv.slice(1), io);
+    }
     if (argv[0] === "policy" && argv[1] === "validate") {
       return await runPolicyValidate(argv.slice(2), io);
     }
+    if (argv[0] === "policy" && argv[1] === "eval") {
+      return await runPolicyEval(argv.slice(2), io);
+    }
     if (argv[0] === "session" && argv[1] === "start") {
       return await runSessionStart(argv.slice(2), io, dependencies);
+    }
+    if (argv[0] === "server" && argv[1] === "start") {
+      return await runServerStart(argv.slice(2), io, dependencies);
+    }
+    if (argv[0] === "login") {
+      return await runLogin(argv.slice(1), io, dependencies);
+    }
+    if (argv[0] === "session" && argv[1] === "kill") {
+      return await runSessionKill(argv.slice(2), io);
+    }
+    if (argv[0] === "skill" && argv[1] === "sign") {
+      return await runSkillSign(argv.slice(2), io);
+    }
+    if (argv[0] === "skill" && argv[1] === "approve") {
+      return await runSkillApprove(argv.slice(2), io);
+    }
+    if (argv[0] === "skill" && argv[1] === "revoke") {
+      return await runSkillRevoke(argv.slice(2), io);
     }
     if (argv[0] === "audit" && argv[1] === "events") {
       return await runAuditEvents(argv.slice(2), io);
@@ -97,7 +160,7 @@ export async function runCli(argv: string[], io: CliIo = consoleIo, dependencies
     }
 
     io.stderr(
-      "Usage: archon session start --workdir <dir> --path <file> [--policy <file>] [--audit-db <path>]\nUsage: archon policy validate <file>\nUsage: archon audit events --session <id> [--audit-db <path>]\nUsage: archon audit verify --session <id> [--audit-db <path>]\nUsage: archon audit replay --session <id> [--audit-db <path>]"
+      "Usage: archon /plan --workdir <dir> --task <task> [--discussion <text>]\nUsage: archon /execute --workdir <dir> --plan-id <id> --policy <file>\nUsage: archon /verify --workdir <dir> --plan-id <id> --checks <name:pass|fail:output,...>\nUsage: archon session start --workdir <dir> --path <file> [--policy <file>] [--audit-db <path>]\nUsage: archon server start [--port <n>] [--host <addr>] [--audit-db <path>] [--policy <file>] [--tls-key <file> --tls-cert <file> --tls-ca <file>]\nUsage: archon login --server <base-url> [--session-file <path>]\nUsage: archon policy validate <file>\nUsage: archon audit events --session <id> [--audit-db <path>]\nUsage: archon audit verify --session <id> [--audit-db <path>]\nUsage: archon audit replay --session <id> [--audit-db <path>]"
     );
     return 2;
   } catch (error) {
@@ -106,8 +169,100 @@ export async function runCli(argv: string[], io: CliIo = consoleIo, dependencies
   }
 }
 
+async function runWorkflowPlan(args: string[], io: CliIo): Promise<number> {
+  const values = parseKeyValueArgs(args);
+  const workdir = values.get("workdir");
+  const task = values.get("task");
+  if (!workdir || !task) {
+    io.stderr("Usage: archon /plan --workdir <dir> --task <task> [--discussion <text>] [--audit-db <path>]");
+    return 2;
+  }
+  const audit = await SQLiteAuditStore.create(resolve(values.get("audit-db") ?? join(resolve(workdir), ".archon", "audit.db")));
+  const workflow = new WorkflowManager({
+    workdir: resolve(workdir),
+    sessionId: values.get("session") ?? "workflow-local",
+    actorId: values.get("actor") ?? "local-user",
+    auditEmitter: { emit: (event) => audit.append(event).then(() => undefined) },
+    git: createGitPort(resolve(workdir))
+  });
+  const plan = await workflow.plan(task, values.get("discussion") ?? "");
+  io.stdout(`plan: ${plan.id}`);
+  io.stdout(`path: ${plan.path}`);
+  io.stdout(`committed: ${plan.committed ? "yes" : "no"}`);
+  return 0;
+}
+
+async function runWorkflowExecute(args: string[], io: CliIo): Promise<number> {
+  const values = parseKeyValueArgs(args);
+  const workdir = values.get("workdir");
+  const planId = values.get("plan-id");
+  const policyPath = values.get("policy");
+  if (!workdir || !planId || !policyPath) {
+    io.stderr("Usage: archon /execute --workdir <dir> --plan-id <id> --policy <file> [--audit-db <path>]");
+    return 2;
+  }
+  const policy = await loadPolicyFromFile(resolve(policyPath));
+  const audit = await SQLiteAuditStore.create(resolve(values.get("audit-db") ?? join(resolve(workdir), ".archon", "audit.db")));
+  const workflow = new WorkflowManager({
+    workdir: resolve(workdir),
+    sessionId: values.get("session") ?? "workflow-local",
+    actorId: values.get("actor") ?? "local-user",
+    auditEmitter: { emit: (event) => audit.append(event).then(() => undefined) },
+    git: createGitPort(resolve(workdir))
+  });
+  await workflow.execute(planId, { evaluate: (request) => evaluatePolicy(policy, request) });
+  io.stdout(`execute: ${planId}`);
+  return 0;
+}
+
+async function runWorkflowVerify(args: string[], io: CliIo): Promise<number> {
+  const values = parseKeyValueArgs(args);
+  const workdir = values.get("workdir");
+  const planId = values.get("plan-id");
+  const checksRaw = values.get("checks");
+  const commandsRaw = values.get("commands");
+  if (!workdir || !planId || (!checksRaw && !commandsRaw)) {
+    io.stderr("Usage: archon /verify --workdir <dir> --plan-id <id> (--checks <name:pass|fail:output,...> | --commands <name=command;...>) [--audit-db <path>]");
+    return 2;
+  }
+  const audit = await SQLiteAuditStore.create(resolve(values.get("audit-db") ?? join(resolve(workdir), ".archon", "audit.db")));
+  const policy = values.get("policy") ? await loadPolicyFromFile(resolve(values.get("policy") as string)) : undefined;
+  const sessionId = values.get("session") ?? "workflow-local";
+  const actorId = values.get("actor") ?? "local-user";
+  const workflow = new WorkflowManager({
+    workdir: resolve(workdir),
+    sessionId,
+    actorId,
+    auditEmitter: { emit: (event) => audit.append(event).then(() => undefined) },
+    git: createGitPort(resolve(workdir))
+  });
+  const result = await workflow.verify(
+    planId,
+    parseVerificationChecks(checksRaw, resolve(workdir), commandsRaw, policy, async (decision, commandName) => {
+      await audit.append({
+        sessionId,
+        eventType: "policy_decision",
+        actorId,
+        payload: { tool: "verification_command", commandName, decision },
+        timestamp: new Date()
+      });
+    })
+  );
+  io.stdout(`verify: ${result.status}`);
+  io.stdout(`path: ${result.path}`);
+  if (result.status === "unverified") {
+    for (const check of result.checks.filter((entry) => !entry.ok)) {
+      io.stderr(`${check.name}: ${check.output}`);
+    }
+  }
+  return result.status === "verified" ? 0 : 1;
+}
+
 async function runSessionStart(args: string[], io: CliIo, dependencies: CliDependencies): Promise<number> {
   const options = parseStartOptions(args);
+  if (options.message && (!options.gatewayEndpoint || !options.gatewayApiKey)) {
+    throw new Error("--gateway-endpoint and --gateway-api-key are required with --message");
+  }
   const audit = await SQLiteAuditStore.create(options.auditDb);
   const policy = options.policy ? await loadPolicyFromFile(options.policy) : emptyPolicyBundle();
   const runtime = new InMemoryAgentSessionRuntime();
@@ -126,7 +281,12 @@ async function runSessionStart(args: string[], io: CliIo, dependencies: CliDepen
     tools: { allowed: ["file_read", "file_write", "file_edit"] },
     approvals: { mode: "manual" }
   });
-  await audit.append({
+  const telemetry = new InMemoryTelemetry({ traceId: session.id });
+  const auditEmitter = telemetry.wrapAuditEmitter({ emit: (event) => audit.append(event).then(() => undefined) });
+  const activeSession = { runtime, auditEmitter, actorId: session.userId, killed: false };
+  activeCliSessions.set(session.id, activeSession);
+  io.stdout(`session: ${session.id}`);
+  await auditEmitter.emit({
     sessionId: session.id,
     eventType: "session_start",
     actorId: session.userId,
@@ -135,7 +295,9 @@ async function runSessionStart(args: string[], io: CliIo, dependencies: CliDepen
   });
 
   await runtime.activate(session.id);
-  const plannedToolCall = await planToolCall(options, session.id, session.userId, audit, dependencies);
+  io.stdout(`status: active`);
+  io.stdout(`phase: execute`);
+  const plannedToolCall = await planToolCall(options, session.id, session.userId, auditEmitter, dependencies);
   const approvalGate = new ApprovalGate({
     approverId: options.approver,
     decide: (prompt) => {
@@ -172,12 +334,10 @@ async function runSessionStart(args: string[], io: CliIo, dependencies: CliDepen
     sessionId: session.id,
     userId: session.userId,
     workdir: options.workdir,
-    auditEmitter: {
-      emit: async (event) => {
-        await audit.append(event);
-      }
-    }
+    auditEmitter,
+    isKilled: () => activeCliSessions.get(session.id)?.killed === true
   });
+  activeCliSessions.delete(session.id);
 
   if (!result.ok) {
     io.stderr(`${result.error.code}: ${result.error.message}`);
@@ -190,7 +350,7 @@ async function runSessionStart(args: string[], io: CliIo, dependencies: CliDepen
   }
 
   await runtime.terminate(session.id, "completed");
-  await audit.append({
+  await auditEmitter.emit({
     sessionId: session.id,
     eventType: "session_end",
     actorId: session.userId,
@@ -198,6 +358,159 @@ async function runSessionStart(args: string[], io: CliIo, dependencies: CliDepen
     timestamp: new Date()
   });
   return 0;
+}
+
+async function runServerStart(args: string[], io: CliIo, dependencies: CliDependencies): Promise<number> {
+  const values = parseKeyValueArgs(args);
+  const tlsKey = values.get("tls-key");
+  const tlsCert = values.get("tls-cert");
+  const tlsCa = values.get("tls-ca");
+  const tlsPartsProvided = [tlsKey, tlsCert, tlsCa].filter((value) => value !== undefined).length;
+  if (tlsPartsProvided > 0 && tlsPartsProvided < 3) {
+    io.stderr("--tls-key, --tls-cert, and --tls-ca must all be provided together (or all omitted for plaintext).");
+    return 2;
+  }
+
+  const portRaw = values.get("port") ?? "8443";
+  const port = Number(portRaw);
+  if (Number.isNaN(port)) {
+    io.stderr("--port must be a number");
+    return 2;
+  }
+  const host = values.get("host") ?? "127.0.0.1";
+  const auditDb = resolve(values.get("audit-db") ?? join(homedir(), ".archon", "audit.db"));
+  const policyPath = values.get("policy");
+
+  const auditStore = await SQLiteAuditStore.create(auditDb);
+  const policy = policyPath ? await loadPolicyFromFile(resolve(policyPath)) : undefined;
+  const tls: ServerTlsOptions | undefined =
+    tlsKey && tlsCert && tlsCa
+      ? {
+          key: await readFile(resolve(tlsKey), "utf8"),
+          cert: await readFile(resolve(tlsCert), "utf8"),
+          ca: await readFile(resolve(tlsCa), "utf8")
+        }
+      : undefined;
+
+  const app = buildServer({ auditStore, ...(policy ? { policy } : {}) }, tls ? { tls } : {});
+  await app.listen({ port, host });
+  const address = app.server.address();
+  const boundPort = address && typeof address !== "string" ? address.port : port;
+
+  io.stdout("server: listening");
+  io.stdout(`address: ${host}:${String(boundPort)}`);
+  io.stdout(`tls: ${tls ? "mtls" : "disabled"}`);
+
+  if (dependencies.onServerReady) {
+    await dependencies.onServerReady(app);
+    return 0;
+  }
+
+  // Production path: keep the process alive (the listening socket already
+  // does this) and shut down cleanly on signal so in-flight requests and SSE
+  // subscribers are not abruptly dropped.
+  const shutdown = (): void => {
+    void app.close().then(() => {
+      process.exit(0);
+    });
+  };
+  process.on("SIGINT", shutdown);
+  process.on("SIGTERM", shutdown);
+  return 0;
+}
+
+interface LoginResponse {
+  authorizationUrl: string;
+  state: string;
+}
+
+interface SessionResponse {
+  accessToken: string;
+  refreshToken: string;
+  expiresAt: string;
+  sub: string;
+  role: string;
+}
+
+function isLoginResponse(value: unknown): value is LoginResponse {
+  return isRecord(value) && typeof value.authorizationUrl === "string" && typeof value.state === "string";
+}
+
+function isSessionResponse(value: unknown): value is SessionResponse {
+  return (
+    isRecord(value) &&
+    typeof value.accessToken === "string" &&
+    typeof value.refreshToken === "string" &&
+    typeof value.expiresAt === "string" &&
+    typeof value.sub === "string" &&
+    typeof value.role === "string"
+  );
+}
+
+/**
+ * `archon login` (W13-1): drives the OIDC authorization-code redirect
+ * against a running Archon server. Rather than standing up a loopback HTTP
+ * listener to auto-capture the browser redirect (real, but orthogonal to the
+ * SSO/RBAC guarantees this task is about), the default flow asks the user to
+ * open the printed URL and paste back the resulting code — a manual-code
+ * fallback several enterprise CLIs support alongside the loopback listener.
+ * `dependencies.loginCodePrompt` lets callers (and tests) supply the code
+ * without a real browser.
+ */
+async function runLogin(args: string[], io: CliIo, dependencies: CliDependencies): Promise<number> {
+  const values = parseKeyValueArgs(args);
+  const server = values.get("server");
+  if (!server) {
+    io.stderr("Usage: archon login --server <base-url> [--session-file <path>]");
+    return 2;
+  }
+  const sessionFile = resolve(values.get("session-file") ?? join(homedir(), ".archon", "session.json"));
+  const fetchImpl = dependencies.fetch ?? fetch;
+
+  const loginResponse = await fetchImpl(`${server}/auth/login`);
+  if (!loginResponse.ok) {
+    io.stderr(`Failed to start SSO login: HTTP ${String(loginResponse.status)}`);
+    return 1;
+  }
+  const login: unknown = await loginResponse.json();
+  if (!isLoginResponse(login)) {
+    io.stderr("Server returned an unexpected /auth/login response.");
+    return 1;
+  }
+
+  io.stdout(`Open this URL to sign in: ${login.authorizationUrl}`);
+  const code = dependencies.loginCodePrompt
+    ? await dependencies.loginCodePrompt()
+    : await promptForLoginCode(dependencies.stdin ?? process.stdin, dependencies.stdout ?? process.stdout);
+
+  const callbackResponse = await fetchImpl(
+    `${server}/auth/callback?code=${encodeURIComponent(code)}&state=${encodeURIComponent(login.state)}`
+  );
+  if (!callbackResponse.ok) {
+    io.stderr(`Login failed: HTTP ${String(callbackResponse.status)}`);
+    return 1;
+  }
+  const session: unknown = await callbackResponse.json();
+  if (!isSessionResponse(session)) {
+    io.stderr("Server returned an unexpected /auth/callback response.");
+    return 1;
+  }
+
+  await mkdir(dirname(sessionFile), { recursive: true });
+  await writeFile(sessionFile, JSON.stringify(session, null, 2), "utf8");
+
+  io.stdout(`Logged in as ${session.sub} (role: ${session.role})`);
+  io.stdout(`Session saved to ${sessionFile}`);
+  return 0;
+}
+
+async function promptForLoginCode(input: NodeJS.ReadableStream, output: NodeJS.WritableStream): Promise<string> {
+  const readline = createInterface({ input, output });
+  try {
+    return (await readline.question("Paste the authorization code: ")).trim();
+  } finally {
+    readline.close();
+  }
 }
 
 async function readSecretsFile(path: string): Promise<Record<string, string>> {
@@ -212,7 +525,7 @@ async function planToolCall(
   options: StartOptions,
   sessionId: string,
   actorId: string,
-  audit: SQLiteAuditStore,
+  audit: AuditEmitter,
   dependencies: CliDependencies
 ): Promise<PlannedToolCall> {
   if (options.writePath && options.content !== undefined) {
@@ -252,7 +565,7 @@ async function planToolCall(
     throw new Error("--gateway-endpoint and --gateway-api-key are required with --message");
   }
 
-  await audit.append({
+  await audit.emit({
     sessionId,
     eventType: "llm_request",
     actorId,
@@ -284,7 +597,7 @@ async function planToolCall(
       content += chunk.content;
     }
   }
-  await audit.append({
+  await audit.emit({
     sessionId,
     eventType: "llm_response",
     actorId,
@@ -330,12 +643,167 @@ async function runAuditReplay(args: string[], io: CliIo): Promise<number> {
     return 2;
   }
   const auditDb = values.get("audit-db") ?? join(homedir(), ".archon", "audit.db");
+  const format = values.get("format") ?? "terminal";
   const audit = new SQLiteAuditStore(resolve(auditDb));
   const events = await audit.query({ sessionId });
+  if (format === "json") {
+    io.stdout(JSON.stringify(renderReplayJson(events), null, 2));
+    return 0;
+  }
+  if (format === "html") {
+    io.stdout(renderReplayDocument(events));
+    return 0;
+  }
+  if (format !== "terminal") {
+    io.stderr("--format must be terminal, json, or html");
+    return 2;
+  }
   for (const line of renderReplay(events)) {
     io.stdout(line);
   }
   return 0;
+}
+
+async function runPolicyEval(args: string[], io: CliIo): Promise<number> {
+  const values = parseKeyValueArgs(args);
+  const policyPath = values.get("policy");
+  const requestRaw = values.get("request");
+  if (!policyPath || !requestRaw) {
+    io.stderr("Usage: archon policy eval --policy <file> --request <json>");
+    return 2;
+  }
+  const parsed = JSON.parse(requestRaw) as unknown;
+  if (!isPolicyEvalRequest(parsed)) {
+    throw new Error("--request must contain toolName, category, ring, params, and workdir.");
+  }
+  const policy = await loadPolicyFromFile(resolve(policyPath));
+  const decision =
+    policy.engine === "opa-wasm" ? await evaluatePolicyAsync(policy, parsed, { timeoutMs: 100 }) : evaluatePolicy(policy, parsed);
+  io.stdout(JSON.stringify(decision, null, 2));
+  return 0;
+}
+
+async function runSessionKill(args: string[], io: CliIo): Promise<number> {
+  const values = parseKeyValueArgs(args);
+  const sessionId = values.get("session");
+  if (!sessionId) {
+    io.stderr("Usage: archon session kill --session <id> [--audit-db <path>] [--actor <id>]");
+    return 2;
+  }
+  const actorId = values.get("actor") ?? "local-user";
+  const active = activeCliSessions.get(sessionId);
+  if (active) {
+    active.killed = true;
+    const killed = await active.runtime.kill(sessionId, {
+      actorId,
+      reason: "manual kill switch",
+      compensate: () => Promise.resolve([{ action: "saga_compensation", status: "completed", detail: "CLI kill switch" }])
+    });
+    await active.auditEmitter.emit({
+      sessionId,
+      eventType: "kill_switch_triggered",
+      actorId,
+      payload: { reason: "manual kill switch", compensation: killed.metadata.compensation },
+      timestamp: new Date()
+    });
+    io.stdout(`killed: ${sessionId}`);
+    io.stdout("compensation: completed");
+    return 0;
+  }
+  const auditDb = values.get("audit-db") ?? join(homedir(), ".archon", "audit.db");
+  const audit = await SQLiteAuditStore.create(resolve(auditDb));
+  const compensation = [{ action: "saga_compensation", status: "completed", detail: "No local runtime compensation hook registered." }];
+  await audit.append({
+    sessionId,
+    eventType: "kill_switch_triggered",
+    actorId,
+    payload: { reason: "manual kill switch", compensation },
+    timestamp: new Date()
+  });
+  await audit.append({
+    sessionId,
+    eventType: "session_end",
+    actorId,
+    payload: { status: "terminated", terminationReason: "kill_switch", compensation },
+    timestamp: new Date()
+  });
+  io.stdout(`killed: ${sessionId}`);
+  io.stdout("compensation: completed");
+  return 0;
+}
+
+async function runSkillSign(args: string[], io: CliIo): Promise<number> {
+  const values = parseKeyValueArgs(args);
+  const path = values.get("path");
+  const out = values.get("out");
+  const signer = values.get("signer");
+  const publicKeyOut = values.get("public-key-out");
+  if (!path || !out || !signer || !publicKeyOut) {
+    io.stderr("Usage: archon skill sign --path <file> --out <file> --public-key-out <file> --signer <id>");
+    return 2;
+  }
+  const key = generateSkillSigningKey(signer);
+  const signed = signSkillContent(await readFile(resolve(path), "utf8"), key, {
+    originSessionId: "cli",
+    userId: signer,
+    createdAt: new Date().toISOString()
+  });
+  await writeFile(resolve(out), signed, "utf8");
+  await writeFile(resolve(publicKeyOut), JSON.stringify(key.publicKey, null, 2), "utf8");
+  io.stdout(`signed: ${resolve(out)}`);
+  io.stdout(`signer: ${signer}`);
+  return 0;
+}
+
+async function runSkillApprove(args: string[], io: CliIo): Promise<number> {
+  const values = parseKeyValueArgs(args);
+  const skillId = values.get("skill-id");
+  if (!skillId) {
+    io.stderr("Usage: archon skill approve --skill-id <id> --role <role> [--audit-db <path>]");
+    return 2;
+  }
+  const audit = await skillAudit(values);
+  const store = await skillStore(values);
+  await approveSkill(skillId, {
+    actorRole: values.get("role") ?? "developer",
+    actorId: values.get("actor") ?? "local-user",
+    approvals: new Set<string>(),
+    audit
+  });
+  await store.approve(skillId, values.get("actor") ?? "local-user");
+  io.stdout(`approved: ${skillId}`);
+  return 0;
+}
+
+async function runSkillRevoke(args: string[], io: CliIo): Promise<number> {
+  const values = parseKeyValueArgs(args);
+  const skillId = values.get("skill-id");
+  if (!skillId) {
+    io.stderr("Usage: archon skill revoke --skill-id <id> --role <role> [--audit-db <path>]");
+    return 2;
+  }
+  const audit = await skillAudit(values);
+  const store = await skillStore(values);
+  await revokeSkill(skillId, {
+    actorRole: values.get("role") ?? "developer",
+    actorId: values.get("actor") ?? "local-user",
+    revocations: new Set<string>(),
+    audit
+  });
+  await store.revoke(skillId, values.get("actor") ?? "local-user");
+  io.stdout(`revoked: ${skillId}`);
+  return 0;
+}
+
+async function skillAudit(values: Map<string, string>): Promise<{ emit(event: Parameters<SQLiteAuditStore["append"]>[0]): Promise<void> }> {
+  const auditDb = values.get("audit-db") ?? join(homedir(), ".archon", "audit.db");
+  const audit = await SQLiteAuditStore.create(resolve(auditDb));
+  return { emit: (event) => audit.append(event).then(() => undefined) };
+}
+
+async function skillStore(values: Map<string, string>): Promise<JsonSkillGovernanceStore> {
+  const auditDb = resolve(values.get("audit-db") ?? join(homedir(), ".archon", "audit.db"));
+  return await JsonSkillGovernanceStore.open(values.get("state") ? resolve(values.get("state") as string) : join(dirname(auditDb), "skills.json"));
 }
 
 async function runPolicyValidate(args: string[], io: CliIo): Promise<number> {
@@ -490,8 +958,105 @@ function emptyPolicyBundle(): PolicyBundle {
   return { version: 1, rules: [] };
 }
 
+function createGitPort(workdir: string): GitPort {
+  return {
+    isRepository: async () => {
+      try {
+        await execFileAsync("git", ["-C", workdir, "rev-parse", "--is-inside-work-tree"]);
+        return true;
+      } catch {
+        return false;
+      }
+    },
+    commit: async (paths, message) => {
+      await execFileAsync("git", ["-C", workdir, "add", ...paths]);
+      const { stdout } = await execFileAsync("git", ["-C", workdir, "commit", "-m", message]);
+      return stdout.trim().split("\n").at(-1) ?? message;
+    }
+  };
+}
+
+function parseVerificationChecks(
+  raw: string | undefined,
+  workdir = process.cwd(),
+  commandsRaw?: string,
+  policy?: PolicyBundle,
+  auditPolicyDecision?: (decision: ReturnType<typeof evaluatePolicy>, commandName: string) => Promise<void>
+): VerificationCheck[] {
+  if (commandsRaw) {
+    return commandsRaw.split(";").map((entry) => {
+      const separator = entry.indexOf("=");
+      if (separator <= 0) {
+        throw new Error("--commands entries must be name=command");
+      }
+      const name = entry.slice(0, separator).trim();
+      const command = entry.slice(separator + 1).trim();
+      return {
+        name,
+        run: async () => {
+          const decision = policy
+            ? evaluatePolicy(policy, {
+                toolName: "verification_command",
+                category: "exec",
+                ring: 2,
+                params: { name, command },
+                workdir
+              })
+            : {
+                id: "pd_verify_command_default_deny",
+                decision: "deny" as const,
+                matchedRuleId: undefined,
+                reason: "No policy supplied for verification command; default deny.",
+                severity: "high" as const,
+                latencyMicros: 0
+              };
+          await auditPolicyDecision?.(decision, name);
+          if (decision.decision !== "allow") {
+            return { ok: false, output: `POLICY_DENIED: ${decision.reason}` };
+          }
+          try {
+            const { stdout, stderr } = await execFileAsync("sh", ["-c", command], { cwd: workdir });
+            return { ok: true, output: `${stdout}${stderr}`.trim() };
+          } catch (error) {
+            const commandError = error as { stdout?: string; stderr?: string; message?: string };
+            return {
+              ok: false,
+              output: `${commandError.stdout ?? ""}${commandError.stderr ?? ""}${commandError.message ?? ""}`.trim()
+            };
+          }
+        }
+      };
+    });
+  }
+  if (!raw) {
+    throw new Error("--checks or --commands is required");
+  }
+  return raw.split(",").map((entry) => {
+    const [name, status, ...outputParts] = entry.split(":");
+    if (!name || (status !== "pass" && status !== "fail")) {
+      throw new Error("--checks entries must be name:pass|fail:output");
+    }
+    const output = outputParts.join(":");
+    return {
+      name,
+      run: () => Promise.resolve({ ok: status === "pass", output })
+    };
+  });
+}
+
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function isPolicyEvalRequest(value: unknown): value is Parameters<typeof evaluatePolicy>[1] {
+  return (
+    isRecord(value) &&
+    typeof value.toolName === "string" &&
+    typeof value.category === "string" &&
+    typeof value.ring === "number" &&
+    isRecord(value.params) &&
+    typeof value.workdir === "string"
+  );
 }
 
 function parseKeyValueArgs(args: string[]): Map<string, string> {

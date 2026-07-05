@@ -1,0 +1,13 @@
+export { connectMcpServer, McpUntrustedServerError } from "./client.js";
+export type { McpConnectOptions, McpConnection } from "./client.js";
+export { HttpMcpTransport } from "./httpTransport.js";
+export type { HttpMcpTransportOptions } from "./httpTransport.js";
+export { detectDescriptionChange, importMcpTools } from "./importTools.js";
+export type { ImportedMcpTool, ImportToolsOptions } from "./importTools.js";
+export { StdioMcpTransport } from "./stdioTransport.js";
+export type { StdioMcpTransportOptions } from "./stdioTransport.js";
+export { FakeMcpTransport } from "./transport.js";
+export { createTransportForServer, McpTransportConfigError } from "./transportFactory.js";
+export type { McpToolCallResult, McpToolDescriptor, McpToolHandler, McpTransport } from "./transport.js";
+export { canonicalServerPayload, verifyServerTrust } from "./trust.js";
+export type { McpServerConfig, McpServerDeclaredTrust, McpTrustLevel, McpTrustOptions, McpTrustResult } from "./trust.js";

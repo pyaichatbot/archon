@@ -6,14 +6,19 @@
     "outDir": "dist",
     "tsBuildInfoFile": "dist/.tsbuildinfo"
   },
+  "include": ["src/**/*.ts"],
   "references": [
-    { "path": "../audit" },
     { "path": "../approval" },
+    { "path": "../audit" },
     { "path": "../core" },
     { "path": "../gateway" },
+    { "path": "../identity" },
     { "path": "../policy" },
     { "path": "../secrets" },
-    { "path": "../tool-router" }
-  ],
-  "include": ["src/**/*.ts"]
+    { "path": "../server" },
+    { "path": "../skills" },
+    { "path": "../telemetry" },
+    { "path": "../tool-router" },
+    { "path": "../workflow" }
+  ]
 }

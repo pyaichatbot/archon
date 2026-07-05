@@ -16,6 +16,10 @@ export default tseslint.config(
     }
   },
   {
-    ignores: ["**/dist/**", "node_modules/**", "*.config.*", "eslint.config.js"]
+    // `stdio-fixture-server.mjs` (W14-2) is a deliberately plain, non-TS
+    // runtime script — it is spawned directly by Node as a real MCP server
+    // subprocess in packages/mcp's tests, not compiled/type-checked source,
+    // so it is excluded the same way `*.config.*` already is.
+    ignores: ["**/dist/**", "node_modules/**", "*.config.*", "eslint.config.js", "**/tests/fixtures/**/*.mjs"]
   }
 );

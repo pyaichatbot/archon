@@ -1,0 +1,21 @@
+version: 1
+categories:
+  block: [admin]
+rules:
+  - id: finserv-human-review-writes
+    effect: require_human_loop
+    reason: Financial-services write actions require explicit human loop review.
+    severity: critical
+    match:
+      categories: [write]
+  - id: finserv-approve-network
+    effect: require_approval
+    reason: Network and integration calls require approval in regulated environments.
+    severity: high
+    match:
+      categories: [network, integration]
+  - id: finserv-allow-reads
+    effect: allow
+    reason: Non-sensitive workspace reads are allowed.
+    match:
+      categories: [read]

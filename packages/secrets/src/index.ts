@@ -94,3 +94,18 @@ export class StaticSecretBroker implements SecretBroker {
     return descriptor;
   }
 }
+
+export {
+  ScopedCredentialBroker,
+  SecretExpiredError,
+  SecretSessionMismatchError,
+  startCredentialSweep
+} from "./scopedCredentialBroker.js";
+export type {
+  CredentialSweepHandle,
+  IntegrationTokenProvider,
+  MintedCredential,
+  MintOptions,
+  ScopedCredentialBrokerOptions,
+  StartCredentialSweepOptions
+} from "./scopedCredentialBroker.js";

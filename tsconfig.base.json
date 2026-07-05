@@ -23,7 +23,15 @@
       "@archon/policy": ["packages/policy/src/index.ts"],
       "@archon/tool-router": ["packages/tool-router/src/index.ts"],
       "@archon/gateway": ["packages/gateway/src/index.ts"],
-      "@archon/secrets": ["packages/secrets/src/index.ts"]
+      "@archon/secrets": ["packages/secrets/src/index.ts"],
+      "@archon/workflow": ["packages/workflow/src/index.ts"],
+      "@archon/context": ["packages/context/src/index.ts"],
+      "@archon/memory": ["packages/memory/src/index.ts"],
+      "@archon/telemetry": ["packages/telemetry/src/index.ts"],
+      "@archon/skills": ["packages/skills/src/index.ts"],
+      "@archon/identity": ["packages/identity/src/index.ts"],
+      "@archon/server": ["packages/server/src/index.ts"],
+      "@archon/mcp": ["packages/mcp/src/index.ts"]
     }
   }
 }

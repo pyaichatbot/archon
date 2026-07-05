@@ -1,0 +1,20 @@
+version: 1
+categories:
+  block: [admin]
+rules:
+  - id: default-allow-reads
+    effect: allow
+    reason: Workspace reads are allowed by default except credential paths.
+    match:
+      categories: [read]
+  - id: default-approve-writes
+    effect: require_approval
+    reason: Writes require human approval by default.
+    match:
+      categories: [write]
+  - id: default-deny-exec
+    effect: deny
+    reason: Exec tools are denied unless an organization policy overrides the template.
+    severity: high
+    match:
+      categories: [exec]

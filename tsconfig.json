@@ -7,6 +7,14 @@
     { "path": "./packages/tool-router" },
     { "path": "./packages/gateway" },
     { "path": "./packages/secrets" },
+    { "path": "./packages/workflow" },
+    { "path": "./packages/context" },
+    { "path": "./packages/memory" },
+    { "path": "./packages/telemetry" },
+    { "path": "./packages/skills" },
+    { "path": "./packages/identity" },
+    { "path": "./packages/server" },
+    { "path": "./packages/mcp" },
     { "path": "./packages/cli" }
   ]
 }

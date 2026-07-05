@@ -1,0 +1,19 @@
+{
+  "name": "@archon/server",
+  "version": "0.1.0",
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "scripts": {
+    "build": "tsc -b"
+  },
+  "dependencies": {
+    "@archon/approval": "0.1.0",
+    "@archon/audit": "0.1.0",
+    "@archon/core": "0.1.0",
+    "@archon/identity": "0.1.0",
+    "@archon/policy": "0.1.0",
+    "@archon/secrets": "0.1.0",
+    "fastify": "^5.9.0"
+  }
+}
