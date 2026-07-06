@@ -1,0 +1,38 @@
+version: 1
+categories:
+  block: [admin]
+rules:
+  - id: healthcare-block-phi-paths
+    effect: deny
+    reason: >-
+      Paths that look like they contain protected health information (patient
+      records, MRNs, medical charts) are blocked outright, ahead of the
+      general read/write posture below. HIPAA minimum-necessary standard: the
+      agent should never touch PHI-shaped paths without an explicit,
+      reviewed override.
+    severity: critical
+    match:
+      categories: [read, write]
+      pathRegex: "(^|/)(patients?|phi|protected-health|medical[-_]?record|mrn)([-_./].*)?$"
+  - id: healthcare-human-review-writes
+    effect: require_human_loop
+    reason: >-
+      All writes require human-in-the-loop review under the HIPAA
+      minimum-necessary standard, even outside PHI-shaped paths.
+    severity: critical
+    match:
+      categories: [write]
+  - id: healthcare-approve-integration
+    effect: require_approval
+    reason: >-
+      Network and integration egress (EHR/EMR APIs, messaging, ticketing)
+      requires explicit approval; PHI must not leave the workspace
+      unreviewed.
+    severity: high
+    match:
+      categories: [network, integration]
+  - id: healthcare-allow-reads
+    effect: allow
+    reason: Non-PHI workspace reads are allowed.
+    match:
+      categories: [read]

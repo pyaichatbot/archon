@@ -33,6 +33,12 @@ export { createGitLabCreateIssueTool, createGitLabCreateMrTool, createGitLabTool
 export type { GitLabCreateIssueParams, GitLabCreateMrParams, GitLabIntegrationOptions } from "./integrations-gitlab.js";
 export { createChatSendMessageTool } from "./integrations-chat.js";
 export type { ChatConnectorOptions, ChatPlatform, ChatSendMessageParams } from "./integrations-chat.js";
+export { createPagerDutyResolveIncidentTool, createPagerDutyTools, createPagerDutyTriggerIncidentTool } from "./integrations-pagerduty.js";
+export type { PagerDutyIntegrationOptions, PagerDutyResolveIncidentParams, PagerDutyTriggerIncidentParams } from "./integrations-pagerduty.js";
+export { createDatadogCreateMonitorTool, createDatadogPostEventTool, createDatadogTools } from "./integrations-datadog.js";
+export type { DatadogCreateMonitorParams, DatadogIntegrationOptions, DatadogPostEventParams } from "./integrations-datadog.js";
+export { createConfluenceAddCommentTool, createConfluenceCreatePageTool, createConfluenceTools } from "./integrations-confluence.js";
+export type { ConfluenceAddCommentParams, ConfluenceCreatePageParams, ConfluenceIntegrationOptions } from "./integrations-confluence.js";
 export { computeIntegrationMetrics, defaultIntegrationForTool } from "./integration-metrics.js";
 export type { ComputeIntegrationMetricsOptions, IntegrationMetrics } from "./integration-metrics.js";
 

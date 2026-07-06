@@ -105,4 +105,52 @@ describe("createIntegrationTool (shared factory for W14-1*)", () => {
     const result = await tool.execute({ notAMessage: true }, context());
     expect(result.error?.code).toBe("INVALID_PARAMS");
   });
+
+  test("execute surfaces CREDENTIAL_MINT_FAILED when the token provider rejects", async () => {
+    const failingProvider: IntegrationTokenProvider = { mint: () => Promise.reject(new Error("provider unavailable")) };
+    const tool = createIntegrationTool(fixtureAdapter, { credentialBroker: new ScopedCredentialBroker(failingProvider) });
+    const result = await tool.execute({ message: "hello team" }, context());
+    expect(result.error?.code).toBe("CREDENTIAL_MINT_FAILED");
+    expect(result.error?.message).toContain("provider unavailable");
+  });
+
+  test("execute surfaces CREDENTIAL_MINT_FAILED when the minted credential resolves to an empty token", async () => {
+    const emptyTokenProvider: IntegrationTokenProvider = { mint: () => Promise.resolve({ value: "", ttlSeconds: 300 }) };
+    const tool = createIntegrationTool(fixtureAdapter, { credentialBroker: new ScopedCredentialBroker(emptyTokenProvider) });
+    const result = await tool.execute({ message: "hello team" }, context());
+    expect(result.error?.code).toBe("CREDENTIAL_MINT_FAILED");
+    expect(result.error?.message).toContain("did not return a usable token");
+  });
+
+  test("execute respects an adapter's custom isSuccessStatus override", async () => {
+    const acceptedAdapter: IntegrationAdapter<FixtureParams> = {
+      ...fixtureAdapter,
+      // This adapter treats 202 Accepted (not just 2xx-default) as success and
+      // 200 as a failure, to prove the override — not `defaultIsSuccessStatus`
+      // — is what execute() actually consults.
+      isSuccessStatus: (status) => status === 202
+    };
+    const httpClient: IntegrationHttpClient = { request: () => Promise.resolve({ status: 202, body: { accepted: true } }) };
+    const tool = createIntegrationTool(acceptedAdapter, { credentialBroker: fakeCredentialBroker(), httpClient });
+    const result = await tool.execute({ message: "hello team" }, context());
+    expect(result.error).toBeUndefined();
+  });
+
+  test("execute's INTEGRATION_REQUEST_FAILED message summarizes a string response body directly", async () => {
+    const httpClient: IntegrationHttpClient = { request: () => Promise.resolve({ status: 503, body: "service unavailable" }) };
+    const tool = createIntegrationTool(fixtureAdapter, { credentialBroker: fakeCredentialBroker(), httpClient });
+    const result = await tool.execute({ message: "hello team" }, context());
+    expect(result.error?.code).toBe("INTEGRATION_REQUEST_FAILED");
+    expect(result.error?.message).toContain("service unavailable");
+  });
+
+  test("execute's INTEGRATION_REQUEST_FAILED message falls back gracefully when the response body cannot be serialized", async () => {
+    const circular: Record<string, unknown> = {};
+    circular.self = circular;
+    const httpClient: IntegrationHttpClient = { request: () => Promise.resolve({ status: 500, body: circular }) };
+    const tool = createIntegrationTool(fixtureAdapter, { credentialBroker: fakeCredentialBroker(), httpClient });
+    const result = await tool.execute({ message: "hello team" }, context());
+    expect(result.error?.code).toBe("INTEGRATION_REQUEST_FAILED");
+    expect(result.error?.message).toContain("<unserializable response body>");
+  });
 });

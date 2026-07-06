@@ -1,4 +1,6 @@
 import { createCipheriv, createDecipheriv, createHash, randomBytes } from "node:crypto";
+import { readFile } from "node:fs/promises";
+import { join } from "node:path";
 import type { AuditEvent, AuditStore } from "@archon/core";
 import { hashEvent, verifyEd25519 } from "@archon/audit";
 
@@ -45,6 +47,80 @@ export async function generateComplianceReport(options: ComplianceReportOptions)
 </body>
 </html>`;
   return { html, pdfBytes: renderMinimalPdf(html) };
+}
+
+/**
+ * Doc-vs-code drift check (W18-1 probe): docs/compliance/owasp-ar-crosswalk.md
+ * makes a testable claim per Evidence line in the form:
+ *   - Evidence: `<path/to/file.test.ts>` — "<substring of a test name>"
+ * `parseCrosswalkEvidence` extracts those claims so `verifyCrosswalkEvidence`
+ * can confirm each one resolves to a real file containing that test name,
+ * rather than trusting that documentation and code stay in sync by hand.
+ */
+export interface CrosswalkEvidenceEntry {
+  arId: string;
+  file: string;
+  testNameContains: string;
+}
+
+const EVIDENCE_LINE_PATTERN = /^-\s*Evidence:\s*`([^`]+)`\s*—\s*"([^"]*)"\s*$/u;
+const AR_HEADING_PATTERN = /^#{1,4}\s*(AR-\d{2})\b/u;
+
+export function parseCrosswalkEvidence(markdown: string): CrosswalkEvidenceEntry[] {
+  const entries: CrosswalkEvidenceEntry[] = [];
+  let currentArId = "";
+  let insideFence = false;
+  for (const rawLine of markdown.split("\n")) {
+    const line = rawLine.trim();
+    if (line.startsWith("```")) {
+      insideFence = !insideFence;
+      continue;
+    }
+    if (insideFence) {
+      continue;
+    }
+    const heading = AR_HEADING_PATTERN.exec(line);
+    if (heading?.[1]) {
+      currentArId = heading[1];
+      continue;
+    }
+    const evidence = EVIDENCE_LINE_PATTERN.exec(line);
+    if (evidence?.[1] !== undefined && evidence[2] !== undefined) {
+      entries.push({ arId: currentArId, file: evidence[1], testNameContains: evidence[2] });
+    }
+  }
+  return entries;
+}
+
+export interface VerifyCrosswalkEvidenceOptions {
+  rootDir: string;
+}
+
+export interface VerifyCrosswalkEvidenceResult {
+  ok: boolean;
+  checked: number;
+  errors: string[];
+}
+
+export async function verifyCrosswalkEvidence(
+  markdown: string,
+  options: VerifyCrosswalkEvidenceOptions
+): Promise<VerifyCrosswalkEvidenceResult> {
+  const entries = parseCrosswalkEvidence(markdown);
+  const errors: string[] = [];
+  for (const entry of entries) {
+    let contents: string;
+    try {
+      contents = await readFile(join(options.rootDir, entry.file), "utf8");
+    } catch {
+      errors.push(`${entry.arId}: evidence file does not exist: ${entry.file}`);
+      continue;
+    }
+    if (!contents.includes(entry.testNameContains)) {
+      errors.push(`${entry.arId}: test name "${entry.testNameContains}" not found in ${entry.file}`);
+    }
+  }
+  return { ok: errors.length === 0, checked: entries.length, errors };
 }
 
 export type SiemProvider = "splunk" | "sentinel" | "elastic";

@@ -36,9 +36,11 @@ rules:
       expect(okExit).toBe(0);
       expect(logSpy).toHaveBeenCalledWith(expect.stringContaining("Policy valid"));
 
+      // Post CLI-UX-pass behavior: an unrecognized command gets a short,
+      // specific error pointing at `archon --help`, not a full usage dump.
       const badExit = await runCli(["bogus"]);
       expect(badExit).toBe(2);
-      expect(errorSpy).toHaveBeenCalledWith(expect.stringContaining("Usage:"));
+      expect(errorSpy).toHaveBeenCalledWith(expect.stringContaining("Unknown command: bogus"));
     } finally {
       logSpy.mockRestore();
       errorSpy.mockRestore();

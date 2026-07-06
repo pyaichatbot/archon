@@ -17,6 +17,7 @@
     { "path": "./packages/mcp" },
     { "path": "./packages/compliance" },
     { "path": "./packages/web" },
+    { "path": "./packages/sdk" },
     { "path": "./packages/cli" }
   ]
 }

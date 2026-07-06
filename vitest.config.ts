@@ -33,7 +33,8 @@ export default defineConfig({
       "@archon/skills": new URL("./packages/skills/src/index.ts", import.meta.url).pathname,
       "@archon/identity": new URL("./packages/identity/src/index.ts", import.meta.url).pathname,
       "@archon/server": new URL("./packages/server/src/index.ts", import.meta.url).pathname,
-      "@archon/mcp": new URL("./packages/mcp/src/index.ts", import.meta.url).pathname
+      "@archon/mcp": new URL("./packages/mcp/src/index.ts", import.meta.url).pathname,
+      "@archon/sdk": new URL("./packages/sdk/src/index.ts", import.meta.url).pathname
     }
   }
 });

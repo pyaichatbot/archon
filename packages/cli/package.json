@@ -1,6 +1,6 @@
 {
   "name": "@archon/cli",
-  "version": "0.1.1",
+  "version": "0.2.0",
   "type": "module",
   "bin": {
     "archon": "./dist/index.js"
@@ -19,6 +19,7 @@
     "@archon/identity": "0.1.0",
     "@archon/policy": "0.1.0",
     "@archon/secrets": "0.1.0",
+    "@archon/sdk": "0.1.0",
     "@archon/server": "0.1.0",
     "@archon/skills": "0.1.0",
     "@archon/telemetry": "0.1.0",

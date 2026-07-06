@@ -1,0 +1,32 @@
+version: 1
+categories:
+  block: [admin]
+rules:
+  - id: gov-deny-exec
+    effect: deny
+    reason: >-
+      Execution is denied by default in high-security government
+      deployments. Enable per-engagement via an explicit policy override,
+      not by editing this template in place.
+    severity: critical
+    match:
+      categories: [exec]
+  - id: gov-human-review-writes
+    effect: require_human_loop
+    reason: All writes require human-in-the-loop review under high-security controls.
+    severity: critical
+    match:
+      categories: [write]
+  - id: gov-human-review-network
+    effect: require_human_loop
+    reason: >-
+      Network and integration egress requires human-in-the-loop review; the
+      default posture is air-gapped-by-default.
+    severity: critical
+    match:
+      categories: [network, integration]
+  - id: gov-allow-reads
+    effect: allow
+    reason: Workspace reads are allowed by default except credential paths.
+    match:
+      categories: [read]

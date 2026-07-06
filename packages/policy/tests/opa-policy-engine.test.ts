@@ -125,7 +125,13 @@ rules:
   test("ships default and finserv templates that validate and pass scenarios", async () => {
     const templates = await loadPolicyTemplates();
 
-    for (const [name, source] of Object.entries(templates)) {
+    // `Object.entries` on a named interface (as opposed to an inline object
+    // literal type) resolves through the `Object.entries(o: {}): [string,
+    // any][]` overload rather than the generic one, so `source` would
+    // otherwise be `any` here — the cast keeps this loop honestly typed as
+    // the `[string, string][]` it actually is (all `PolicyTemplateSet`
+    // fields are template YAML strings).
+    for (const [name, source] of Object.entries(templates) as Array<[string, string]>) {
       expect(validatePolicyYaml(source), name).toMatchObject({ ok: true });
     }
 

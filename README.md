@@ -44,6 +44,8 @@ Every audit event is SHA-256 hash-chained to the previous event and signed with 
 
 Start at [docs/specs/00-README.md](docs/specs/00-README.md) for the document map (PRD, architecture, specs, ADRs) and [docs/tasks/README.md](docs/tasks/README.md) for the week-by-week execution plan.
 
+Writing an extension or embedding Archon under your own orchestrator? See [docs/extensions/README.md](docs/extensions/README.md) (API reference) and [docs/extensions/tutorial.md](docs/extensions/tutorial.md) (step-by-step, with a working example under [examples/extensions/example-extension](examples/extensions/example-extension)).
+
 ## Community
 
 - **Discord:** https://discord.gg/archon-project (community chat, support, roadmap discussion)

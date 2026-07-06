@@ -1,17 +1,20 @@
 #!/usr/bin/env node
 import { execFile } from "node:child_process";
-import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { constants as fsConstants } from "node:fs";
+import { access, mkdir, readFile, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { createInterface } from "node:readline/promises";
+import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { ApprovalGate, type ApprovalDecision, type ApprovalPrompt } from "@archon/approval";
 import { PostgresAuditStore, renderReplay, renderReplayDocument, renderReplayJson, SQLiteAuditStore } from "@archon/audit";
 import { generateComplianceReport } from "@archon/compliance";
 import { InMemoryAgentSessionRuntime } from "@archon/core";
 import { LiteLLMGateway, ResilientGateway, type LLMMessage } from "@archon/gateway";
-import { evaluatePolicy, evaluatePolicyAsync, loadPolicyFromFile, RedisPolicyCache, validatePolicyYaml, type PolicyBundle, type PolicyCacheClient } from "@archon/policy";
+import { evaluatePolicy, evaluatePolicyAsync, loadPolicyFromFile, loadPolicyTemplates, RedisPolicyCache, validatePolicyYaml, type PolicyBundle, type PolicyCacheClient } from "@archon/policy";
 import { StaticSecretBroker } from "@archon/secrets";
+import { FIRST_PARTY_EXTENSIONS } from "@archon/sdk";
 import { buildServer, createWebhookNotificationSink, QueuedApprovalGate, type PendingApproval, type ServerTlsOptions } from "@archon/server";
 import { approveSkill, generateSkillSigningKey, JsonSkillGovernanceStore, revokeSkill, signSkillContent } from "@archon/skills";
 import type { FastifyInstance } from "fastify";
@@ -124,9 +127,15 @@ const activeCliSessions = new Map<
 export async function runCli(argv: string[], io: CliIo = consoleIo, dependencies: CliDependencies = {}): Promise<number> {
   try {
     if (argv.length === 0) {
-      io.stdout(renderLaunchIntro({ color: shouldUseColor(dependencies.env ?? process.env) }));
-      io.stderr(usageText());
-      return 2;
+      io.stdout(renderWelcomeScreen({ color: shouldUseColor(dependencies.env ?? process.env) }));
+      return 0;
+    }
+    if (argv[0] === "--help" || argv[0] === "-h" || argv[0] === "help") {
+      io.stdout(usageText());
+      return 0;
+    }
+    if (argv[0] === "--version" || argv[0] === "-v" || argv[0] === "version") {
+      return await runVersion(io);
     }
     if (argv[0] === "/plan") {
       return await runWorkflowPlan(argv.slice(1), io);
@@ -179,8 +188,20 @@ export async function runCli(argv: string[], io: CliIo = consoleIo, dependencies
     if (argv[0] === "compliance" && argv[1] === "report") {
       return await runComplianceReport(argv.slice(2), io);
     }
+    if (argv[0] === "extension" && argv[1] === "list") {
+      return runExtensionList(io);
+    }
+    if (argv[0] === "setup") {
+      return await runSetup(argv.slice(1), io);
+    }
+    if (argv[0] === "doctor") {
+      return await runDoctor(argv.slice(1), io);
+    }
+    if (argv[0] === "model" && argv[1] === "list") {
+      return await runModelList(argv.slice(2), io, dependencies);
+    }
 
-    io.stderr(usageText());
+    io.stderr(`Unknown command: ${argv.join(" ")}\nRun \`archon --help\` for the full command list.`);
     return 2;
   } catch (error) {
     io.stderr(error instanceof Error ? error.message : "Unknown CLI error");
@@ -189,7 +210,50 @@ export async function runCli(argv: string[], io: CliIo = consoleIo, dependencies
 }
 
 function usageText(): string {
-  return "Usage: archon /plan --workdir <dir> --task <task> [--discussion <text>]\nUsage: archon /execute --workdir <dir> --plan-id <id> --policy <file>\nUsage: archon /verify --workdir <dir> --plan-id <id> --checks <name:pass|fail:output,...>\nUsage: archon chat --gateway-endpoint <url> --gateway-api-key <key> --model <model>\nUsage: archon session start --workdir <dir> --path <file> [--policy <file>] [--audit-db <path>]\nUsage: archon server start [--port <n>] [--host <addr>] [--audit-db <path>] [--policy <file>] [--tls-key <file> --tls-cert <file> --tls-ca <file>]\nUsage: archon login --server <base-url> [--session-file <path>]\nUsage: archon policy validate <file>\nUsage: archon audit events --session <id> [--audit-db <path>]\nUsage: archon audit verify --session <id> [--audit-db <path>]\nUsage: archon audit replay --session <id> [--audit-db <path>]\nUsage: archon compliance report --from <iso> --to <iso> [--audit-db <path>] [--out-dir <dir>]";
+  return "Usage: archon --version | -v | version\nUsage: archon setup [--dir <path>]\nUsage: archon doctor [--dir <path>] [--policy <file>]\nUsage: archon /plan --workdir <dir> --task <task> [--discussion <text>]\nUsage: archon /execute --workdir <dir> --plan-id <id> --policy <file>\nUsage: archon /verify --workdir <dir> --plan-id <id> --checks <name:pass|fail:output,...>\nUsage: archon chat --gateway-endpoint <url> --gateway-api-key <key> --model <model>\nUsage: archon model list --gateway-endpoint <url> --gateway-api-key <key>\nUsage: archon session start --workdir <dir> --path <file> [--policy <file>] [--audit-db <path>]\nUsage: archon server start [--port <n>] [--host <addr>] [--audit-db <path>] [--policy <file>] [--tls-key <file> --tls-cert <file> --tls-ca <file>]\nUsage: archon login --server <base-url> [--session-file <path>]\nUsage: archon policy validate <file>\nUsage: archon audit events --session <id> [--audit-db <path>]\nUsage: archon audit verify --session <id> [--audit-db <path>]\nUsage: archon audit replay --session <id> [--audit-db <path>]\nUsage: archon compliance report --from <iso> --to <iso> [--audit-db <path>] [--out-dir <dir>]\nUsage: archon extension list";
+}
+
+const ASCII_BANNER_LINES: readonly string[] = [
+  " █████╗ ██████╗  ██████╗██╗  ██╗ ██████╗ ███╗   ██╗",
+  "██╔══██╗██╔══██╗██╔════╝██║  ██║██╔═══██╗████╗  ██║",
+  "███████║██████╔╝██║     ███████║██║   ██║██╔██╗ ██║",
+  "██╔══██║██╔══██╗██║     ██╔══██║██║   ██║██║╚██╗██║",
+  "██║  ██║██║  ██║╚██████╗██║  ██║╚██████╔╝██║ ╚████║",
+  "╚═╝  ╚═╝╚═╝  ╚═╝ ╚═════╝╚═╝  ╚═╝ ╚═════╝ ╚═╝  ╚═══╝"
+];
+
+/** Real block-letter ASCII-art wordmark, distinct from `renderLaunchIntro`'s plain colorized text — used on the CLI's home screen (bare `archon`). */
+export function renderAsciiBanner(options: { color: boolean }): string {
+  const cyan = (value: string): string => colorize(value, "[36m", options.color);
+  return ASCII_BANNER_LINES.map((line) => cyan(line)).join("\n");
+}
+
+/**
+ * The screen shown for a bare `archon` invocation (CLI UX pass, post code
+ * review): a welcoming home screen rather than an error. Curated to the
+ * handful of commands a new user reaches for first; `archon --help` is the
+ * full reference (every subcommand and flag).
+ */
+export function renderWelcomeScreen(options: { color: boolean }): string {
+  const green = (value: string): string => colorize(value, "[32m", options.color);
+  const dim = (value: string): string => colorize(value, "[2m", options.color);
+  const bold = (value: string): string => colorize(value, "[1m", options.color);
+  return [
+    renderAsciiBanner(options),
+    green("ARCHON — governed agent runtime — policy-gated execution, signed audit, enterprise approvals"),
+    "",
+    bold("Get started:"),
+    "  archon setup                                                                   Create your local config dir + starter policy",
+    "  archon doctor                                                                  Check that your local environment is ready",
+    "  archon chat --gateway-endpoint <url> --gateway-api-key <key> --model <model>   Start an interactive session",
+    "  archon model list --gateway-endpoint <url> --gateway-api-key <key>             List models available from your gateway",
+    "  archon session start --workdir <dir> --path <file>                            Run a single governed session",
+    "  archon extension list                                                          List available first-party extensions",
+    "  archon policy validate <file>                                                  Check a policy file before using it",
+    "  archon audit verify --session <id>                                             Verify a session's signed audit chain",
+    "",
+    dim("Run `archon --help` for the full command reference.")
+  ].join("\n");
 }
 
 export function renderLaunchIntro(options: { color: boolean }): string {
@@ -216,6 +280,156 @@ function shouldUseColor(env: Record<string, string | undefined>): boolean {
 
 function isAutonomousOrCi(env: Record<string, string | undefined>): boolean {
   return env.CI === "true" || env.ARCHON_CI === "true" || env.ARCHON_AUTONOMOUS === "true";
+}
+
+/**
+ * `archon --version` / `-v` / `version` (W18-5): reads this package's own
+ * package.json rather than hard-coding a version string, so the CLI can
+ * never report a version that drifts from what was actually published.
+ * Resolved relative to this module (works from both `src/index.ts` under
+ * the test runner and the bundled `dist/index.js`, which sit one directory
+ * below `packages/cli/package.json` either way).
+ */
+async function runVersion(io: CliIo): Promise<number> {
+  const packageJsonPath = join(dirname(fileURLToPath(import.meta.url)), "..", "package.json");
+  const pkg = JSON.parse(await readFile(packageJsonPath, "utf8")) as { version: string };
+  io.stdout(`archon ${pkg.version}`);
+  return 0;
+}
+
+/**
+ * `archon extension list` (code-review fix): lists the `@archon/sdk`
+ * first-party extensions. This makes `@archon/sdk` and its extensions
+ * reachable from a real end-user surface, not only from the SDK package's
+ * own tests and docs example — a prior review found the whole SDK/extension
+ * deliverable was otherwise orphaned from the CLI.
+ */
+function runExtensionList(io: CliIo): number {
+  const extensions = [...FIRST_PARTY_EXTENSIONS]
+    .sort((a, b) => a.name.localeCompare(b.name))
+    .map((entry) => ({ name: entry.name, minAllowedRing: entry.minAllowedRing }));
+  io.stdout(JSON.stringify(extensions));
+  return 0;
+}
+
+/**
+ * `archon setup` (CLI UX pass, phase 2): idempotent local onboarding — makes
+ * sure `~/.archon` (or `--dir <path>`) exists and seeds it with the `default`
+ * policy template the first time only. Never overwrites a policy the user
+ * has already hand-edited.
+ */
+async function runSetup(args: string[], io: CliIo): Promise<number> {
+  const values = parseKeyValueArgs(args);
+  const dir = resolve(values.get("dir") ?? join(homedir(), ".archon"));
+  await mkdir(dir, { recursive: true });
+  const policyPath = join(dir, "policy.yaml");
+  try {
+    await access(policyPath);
+    io.stdout(`Policy already exists, left untouched: ${policyPath}`);
+  } catch {
+    const templates = await loadPolicyTemplates();
+    await writeFile(policyPath, templates.default, "utf8");
+    io.stdout(`Wrote starter policy: ${policyPath}`);
+  }
+  io.stdout(`Config directory ready: ${dir}`);
+  return 0;
+}
+
+type DoctorCheckStatus = "ok" | "warn" | "fail";
+interface DoctorCheck {
+  status: DoctorCheckStatus;
+  message: string;
+}
+
+/**
+ * `archon doctor` (CLI UX pass, phase 2): quick, read-only diagnostics for a
+ * local install — Node version, config-directory writability, and (if a
+ * policy is configured) that it parses cleanly. Exits 1 only on a genuine
+ * `fail`; a missing-but-not-yet-configured policy or config dir is a `warn`
+ * (fixable via `archon setup`), not a failure.
+ */
+async function runDoctor(args: string[], io: CliIo): Promise<number> {
+  const values = parseKeyValueArgs(args);
+  const dir = resolve(values.get("dir") ?? join(homedir(), ".archon"));
+  const explicitPolicyPath = values.get("policy");
+  const policyPath = explicitPolicyPath ? resolve(explicitPolicyPath) : join(dir, "policy.yaml");
+
+  const checks: DoctorCheck[] = [
+    checkNodeVersion(),
+    await checkConfigDir(dir),
+    await checkPolicy(policyPath, explicitPolicyPath !== undefined)
+  ];
+
+  for (const check of checks) {
+    io.stdout(`[${check.status}] ${check.message}`);
+  }
+  return checks.some((check) => check.status === "fail") ? 1 : 0;
+}
+
+function checkNodeVersion(): DoctorCheck {
+  const major = Number(process.version.replace(/^v/u, "").split(".")[0]);
+  return major >= 22
+    ? { status: "ok", message: `Node.js ${process.version} (>= 22 required)` }
+    : { status: "fail", message: `Node.js ${process.version} is below the required minimum (>= 22)` };
+}
+
+async function checkConfigDir(dir: string): Promise<DoctorCheck> {
+  try {
+    await access(dir, fsConstants.W_OK);
+    return { status: "ok", message: `Config directory is writable: ${dir}` };
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") {
+      return { status: "warn", message: `Config directory not found yet: ${dir} (run \`archon setup\`)` };
+    }
+    return { status: "fail", message: `Config directory is not writable: ${dir}` };
+  }
+}
+
+async function checkPolicy(policyPath: string, explicit: boolean): Promise<DoctorCheck> {
+  let source: string;
+  try {
+    source = await readFile(policyPath, "utf8");
+  } catch {
+    return explicit
+      ? { status: "fail", message: `Policy file not found: ${policyPath}` }
+      : { status: "warn", message: `No policy configured yet: ${policyPath} (run \`archon setup\`)` };
+  }
+  const result = validatePolicyYaml(source);
+  return result.ok
+    ? { status: "ok", message: `Policy is valid: ${policyPath}` }
+    : { status: "fail", message: `Policy is invalid: ${policyPath} — ${result.errors.join("; ")}` };
+}
+
+/**
+ * `archon model list` (CLI UX pass, phase 2): GETs `${gatewayEndpoint}/models`
+ * with the same OpenAI/LiteLLM-compatible `Authorization: Bearer` convention
+ * `LiteLLMGateway.complete()` uses for `/chat/completions`, so it works
+ * against any gateway already configured for `archon chat`.
+ */
+async function runModelList(args: string[], io: CliIo, dependencies: CliDependencies): Promise<number> {
+  const values = parseKeyValueArgs(args);
+  const endpoint = values.get("gateway-endpoint");
+  const apiKey = values.get("gateway-api-key");
+  if (!endpoint || !apiKey) {
+    io.stderr("Usage: archon model list --gateway-endpoint <url> --gateway-api-key <key>");
+    return 2;
+  }
+  const fetchImpl = dependencies.fetch ?? fetch;
+  let response: Response;
+  try {
+    response = await fetchImpl(`${endpoint}/models`, { headers: { Authorization: `Bearer ${apiKey}` } });
+  } catch (error) {
+    io.stderr(`Failed to reach gateway: ${error instanceof Error ? error.message : "unknown error"}`);
+    return 1;
+  }
+  if (!response.ok) {
+    io.stderr(`Gateway returned ${String(response.status)}: ${await response.text()}`);
+    return 1;
+  }
+  const body = (await response.json()) as { data?: Array<{ id: string }> };
+  const models = [...(body.data ?? [])].sort((a, b) => a.id.localeCompare(b.id));
+  io.stdout(JSON.stringify(models));
+  return 0;
 }
 
 async function runComplianceReport(args: string[], io: CliIo): Promise<number> {

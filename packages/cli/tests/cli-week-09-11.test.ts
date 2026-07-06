@@ -75,7 +75,14 @@ rules: []
     const decision = JSON.parse(writes.join("\n")) as Record<string, unknown>;
     expect(exitCode).toBe(0);
     expect(decision.decision).toBe("deny");
-    expect(decision.matchedRuleId).toBe("opa-wasm-load-failed");
+    // The CLI's fixed 100ms worker timeout (packages/cli/src/index.ts) races
+    // a real `worker_thread` spawn against a `setTimeout` (packages/policy/
+    // src/index.ts). Both outcomes are the correct fail-closed result for
+    // invalid WASM bytes; under CPU contention (e.g. the full suite running
+    // in parallel) the worker's own "load failed" message can legitimately
+    // lose that race to the timeout, so this asserts on the fail-closed
+    // *property* rather than which of the two equally-valid rule IDs won.
+    expect(["opa-wasm-load-failed", "opa-eval-timeout"]).toContain(decision.matchedRuleId);
   });
 });
 

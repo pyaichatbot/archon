@@ -324,21 +324,37 @@ export class PolicyBundleManager {
   }
 }
 
-export async function loadPolicyTemplates(): Promise<{ default: string; finserv: string }> {
+export interface PolicyTemplateSet {
+  default: string;
+  finserv: string;
+  /** HIPAA-aligned template (W18-3): PHI-path blocks, human-loop writes, approved egress. */
+  healthcare: string;
+  /** High-security/government template (W18-3): exec denied, human-loop writes and egress. */
+  government: string;
+}
+
+const TEMPLATE_FILENAMES: ReadonlyArray<[keyof PolicyTemplateSet, string]> = [
+  ["default", "default.yaml"],
+  ["finserv", "finserv.yaml"],
+  ["healthcare", "healthcare.yaml"],
+  ["government", "government.yaml"]
+];
+
+export async function loadPolicyTemplates(): Promise<PolicyTemplateSet> {
   const templatesDir = join(dirname(fileURLToPath(import.meta.url)), "..", "templates");
   const fallbackDir = join(process.cwd(), "packages", "policy", "templates");
+  const readAllFrom = (dir: string): Promise<PolicyTemplateSet> =>
+    Promise.all(TEMPLATE_FILENAMES.map(([, filename]) => readFile(join(dir, filename), "utf8"))).then((contents) => {
+      const result = {} as PolicyTemplateSet;
+      TEMPLATE_FILENAMES.forEach(([key], index) => {
+        result[key] = contents[index] as string;
+      });
+      return result;
+    });
   try {
-    const [defaultTemplate, finserv] = await Promise.all([
-      readFile(join(templatesDir, "default.yaml"), "utf8"),
-      readFile(join(templatesDir, "finserv.yaml"), "utf8")
-    ]);
-    return { default: defaultTemplate, finserv };
+    return await readAllFrom(templatesDir);
   } catch {
-    const [defaultTemplate, finserv] = await Promise.all([
-      readFile(join(fallbackDir, "default.yaml"), "utf8"),
-      readFile(join(fallbackDir, "finserv.yaml"), "utf8")
-    ]);
-    return { default: defaultTemplate, finserv };
+    return await readAllFrom(fallbackDir);
   }
 }
 

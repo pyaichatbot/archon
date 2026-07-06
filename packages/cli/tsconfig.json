@@ -16,6 +16,7 @@
     { "path": "../identity" },
     { "path": "../policy" },
     { "path": "../secrets" },
+    { "path": "../sdk" },
     { "path": "../server" },
     { "path": "../skills" },
     { "path": "../telemetry" },
