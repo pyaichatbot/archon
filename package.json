@@ -2,8 +2,29 @@
   "name": "archon",
   "version": "0.2.0",
   "private": true,
+  "description": "Enterprise control plane and governed runtime for approved AI agents.",
   "license": "Apache-2.0",
   "type": "module",
+  "homepage": "https://github.com/pyaichatbot/archon#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/pyaichatbot/archon.git"
+  },
+  "bugs": {
+    "url": "https://github.com/pyaichatbot/archon/issues"
+  },
+  "keywords": [
+    "ai-agents",
+    "agent-runtime",
+    "enterprise-ai",
+    "policy-engine",
+    "approval-workflows",
+    "audit-log",
+    "rbac",
+    "mcp",
+    "typescript",
+    "kubernetes"
+  ],
   "workspaces": [
     "packages/*"
   ],
