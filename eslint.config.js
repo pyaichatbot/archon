@@ -20,6 +20,6 @@ export default tseslint.config(
     // runtime script — it is spawned directly by Node as a real MCP server
     // subprocess in packages/mcp's tests, not compiled/type-checked source,
     // so it is excluded the same way `*.config.*` already is.
-    ignores: ["**/dist/**", "node_modules/**", "*.config.*", "eslint.config.js", "**/tests/fixtures/**/*.mjs"]
+    ignores: ["**/dist/**", "coverage/**", "node_modules/**", "*.config.*", "eslint.config.js", "**/tests/fixtures/**/*.mjs"]
   }
 );
