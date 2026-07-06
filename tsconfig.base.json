@@ -31,7 +31,9 @@
       "@archon/skills": ["packages/skills/src/index.ts"],
       "@archon/identity": ["packages/identity/src/index.ts"],
       "@archon/server": ["packages/server/src/index.ts"],
-      "@archon/mcp": ["packages/mcp/src/index.ts"]
+      "@archon/mcp": ["packages/mcp/src/index.ts"],
+      "@archon/compliance": ["packages/compliance/src/index.ts"],
+      "@archon/web": ["packages/web/src/index.ts"]
     }
   }
 }

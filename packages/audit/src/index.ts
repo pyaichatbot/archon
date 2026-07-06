@@ -6,6 +6,7 @@ import { canonicalize, hashEvent } from "./hashChain.js";
 import { Ed25519Signer, verifyEd25519, type Signer, type SigningAlgorithm } from "./signing.js";
 
 export { Ed25519Signer, verifyEd25519 };
+export { canonicalize, hashEvent };
 export type { Signer, SigningAlgorithm };
 export { PostgresAuditStore } from "./postgres.js";
 export type { PgQueryable, PostgresAuditStoreOptions } from "./postgres.js";
@@ -46,7 +47,7 @@ export class SQLiteAuditStore implements AuditStore {
   public static readonly GENESIS_HASH = "0".repeat(64);
 
   private readonly db: DatabaseSyncInstance;
-  private readonly signer: Signer;
+  private signer: Signer;
 
   public constructor(
     private readonly dbPath: string,
@@ -211,6 +212,23 @@ export class SQLiteAuditStore implements AuditStore {
       | { public_key: string }
       | undefined;
     return row?.public_key;
+  }
+
+  public rotateSignerForExport(nextSigner: Signer): void {
+    this.signer = nextSigner;
+    this.db
+      .prepare(
+        "INSERT OR IGNORE INTO signing_keys (key_id, alg, public_key, created_at) VALUES (?, ?, ?, ?)"
+      )
+      .run(nextSigner.keyId, nextSigner.alg, nextSigner.publicKeyHex, new Date().toISOString());
+  }
+
+  public resolvePublicKeyForExport(keyId: string): string {
+    const publicKey = this.resolvePublicKey(keyId);
+    if (!publicKey) {
+      throw new Error(`Unknown signing key ${keyId}`);
+    }
+    return publicKey;
   }
 
   private latestForSession(sessionId: string): AuditRow | null {

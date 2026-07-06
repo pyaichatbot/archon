@@ -47,7 +47,7 @@ export class PostgresAuditStore implements AuditStore {
 
   private constructor(
     private readonly db: PgQueryable,
-    private readonly signer: Signer
+    private signer: Signer
   ) {}
 
   /**
@@ -243,6 +243,24 @@ export class PostgresAuditStore implements AuditStore {
     const result = await this.db.query("SELECT public_key FROM signing_keys WHERE key_id = $1", [keyId]);
     const row = result.rows[0] as unknown as { public_key: string } | undefined;
     return row?.public_key;
+  }
+
+  public async resolvePublicKeyForExport(keyId: string): Promise<string> {
+    const publicKey = await this.resolvePublicKey(keyId);
+    if (!publicKey) {
+      throw new Error(`Unknown signing key ${keyId}`);
+    }
+    return publicKey;
+  }
+
+  public async rotateSignerForExport(nextSigner: Signer): Promise<void> {
+    this.signer = nextSigner;
+    await this.db.query(
+      `INSERT INTO signing_keys (key_id, alg, public_key, created_at)
+       VALUES ($1, $2, $3, now())
+       ON CONFLICT (key_id) DO NOTHING;`,
+      [nextSigner.keyId, nextSigner.alg, nextSigner.publicKeyHex]
+    );
   }
 
   private async latestForSession(sessionId: string): Promise<AuditRow | undefined> {

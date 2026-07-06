@@ -6,12 +6,13 @@ import { dirname, join, resolve } from "node:path";
 import { createInterface } from "node:readline/promises";
 import { promisify } from "node:util";
 import { ApprovalGate, type ApprovalDecision, type ApprovalPrompt } from "@archon/approval";
-import { renderReplay, renderReplayDocument, renderReplayJson, SQLiteAuditStore } from "@archon/audit";
+import { PostgresAuditStore, renderReplay, renderReplayDocument, renderReplayJson, SQLiteAuditStore } from "@archon/audit";
+import { generateComplianceReport } from "@archon/compliance";
 import { InMemoryAgentSessionRuntime } from "@archon/core";
-import { LiteLLMGateway, ResilientGateway } from "@archon/gateway";
-import { evaluatePolicy, evaluatePolicyAsync, loadPolicyFromFile, validatePolicyYaml, type PolicyBundle } from "@archon/policy";
+import { LiteLLMGateway, ResilientGateway, type LLMMessage } from "@archon/gateway";
+import { evaluatePolicy, evaluatePolicyAsync, loadPolicyFromFile, RedisPolicyCache, validatePolicyYaml, type PolicyBundle, type PolicyCacheClient } from "@archon/policy";
 import { StaticSecretBroker } from "@archon/secrets";
-import { buildServer, type ServerTlsOptions } from "@archon/server";
+import { buildServer, createWebhookNotificationSink, QueuedApprovalGate, type PendingApproval, type ServerTlsOptions } from "@archon/server";
 import { approveSkill, generateSkillSigningKey, JsonSkillGovernanceStore, revokeSkill, signSkillContent } from "@archon/skills";
 import type { FastifyInstance } from "fastify";
 import { InMemoryTelemetry } from "@archon/telemetry";
@@ -89,6 +90,15 @@ export interface CliDependencies {
    * used by `archon login`. Defaults to an interactive stdin/stdout prompt.
    */
   loginCodePrompt?: () => Promise<string>;
+  /** Test/embedding override for process.env. */
+  env?: Record<string, string | undefined>;
+  /** Test/embedding override for interactive chat completion. Production uses the configured gateway. */
+  chatComplete?: (messages: readonly LLMMessage[]) => Promise<string>;
+  /** Test/embedding override for server audit-store construction. Production uses SQLite or pg-backed DATABASE_URL. */
+  createServerAuditStore?: (
+    databaseUrl: string | undefined,
+    sqlitePath: string
+  ) => Promise<{ kind: "sqlite" | "postgres"; store: SQLiteAuditStore | PostgresAuditStore }>;
 }
 
 type PlannedToolCall =
@@ -113,6 +123,11 @@ const activeCliSessions = new Map<
 
 export async function runCli(argv: string[], io: CliIo = consoleIo, dependencies: CliDependencies = {}): Promise<number> {
   try {
+    if (argv.length === 0) {
+      io.stdout(renderLaunchIntro({ color: shouldUseColor(dependencies.env ?? process.env) }));
+      io.stderr(usageText());
+      return 2;
+    }
     if (argv[0] === "/plan") {
       return await runWorkflowPlan(argv.slice(1), io);
     }
@@ -133,6 +148,9 @@ export async function runCli(argv: string[], io: CliIo = consoleIo, dependencies
     }
     if (argv[0] === "server" && argv[1] === "start") {
       return await runServerStart(argv.slice(2), io, dependencies);
+    }
+    if (argv[0] === "chat") {
+      return await runChat(argv.slice(1), io, dependencies);
     }
     if (argv[0] === "login") {
       return await runLogin(argv.slice(1), io, dependencies);
@@ -158,14 +176,150 @@ export async function runCli(argv: string[], io: CliIo = consoleIo, dependencies
     if (argv[0] === "audit" && argv[1] === "replay") {
       return await runAuditReplay(argv.slice(2), io);
     }
+    if (argv[0] === "compliance" && argv[1] === "report") {
+      return await runComplianceReport(argv.slice(2), io);
+    }
 
-    io.stderr(
-      "Usage: archon /plan --workdir <dir> --task <task> [--discussion <text>]\nUsage: archon /execute --workdir <dir> --plan-id <id> --policy <file>\nUsage: archon /verify --workdir <dir> --plan-id <id> --checks <name:pass|fail:output,...>\nUsage: archon session start --workdir <dir> --path <file> [--policy <file>] [--audit-db <path>]\nUsage: archon server start [--port <n>] [--host <addr>] [--audit-db <path>] [--policy <file>] [--tls-key <file> --tls-cert <file> --tls-ca <file>]\nUsage: archon login --server <base-url> [--session-file <path>]\nUsage: archon policy validate <file>\nUsage: archon audit events --session <id> [--audit-db <path>]\nUsage: archon audit verify --session <id> [--audit-db <path>]\nUsage: archon audit replay --session <id> [--audit-db <path>]"
-    );
+    io.stderr(usageText());
     return 2;
   } catch (error) {
     io.stderr(error instanceof Error ? error.message : "Unknown CLI error");
     return 1;
+  }
+}
+
+function usageText(): string {
+  return "Usage: archon /plan --workdir <dir> --task <task> [--discussion <text>]\nUsage: archon /execute --workdir <dir> --plan-id <id> --policy <file>\nUsage: archon /verify --workdir <dir> --plan-id <id> --checks <name:pass|fail:output,...>\nUsage: archon chat --gateway-endpoint <url> --gateway-api-key <key> --model <model>\nUsage: archon session start --workdir <dir> --path <file> [--policy <file>] [--audit-db <path>]\nUsage: archon server start [--port <n>] [--host <addr>] [--audit-db <path>] [--policy <file>] [--tls-key <file> --tls-cert <file> --tls-ca <file>]\nUsage: archon login --server <base-url> [--session-file <path>]\nUsage: archon policy validate <file>\nUsage: archon audit events --session <id> [--audit-db <path>]\nUsage: archon audit verify --session <id> [--audit-db <path>]\nUsage: archon audit replay --session <id> [--audit-db <path>]\nUsage: archon compliance report --from <iso> --to <iso> [--audit-db <path>] [--out-dir <dir>]";
+}
+
+export function renderLaunchIntro(options: { color: boolean }): string {
+  const cyan = (value: string): string => colorize(value, "\u001B[36m", options.color);
+  const green = (value: string): string => colorize(value, "\u001B[32m", options.color);
+  const dim = (value: string): string => colorize(value, "\u001B[2m", options.color);
+  return [
+    `${cyan("ARCHON")} ${green("governed agent runtime")}`,
+    dim("Policy-gated execution | signed audit | enterprise approvals"),
+    dim("Type /exit to leave chat. Write/integration actions stay approval-gated.")
+  ].join("\n");
+}
+
+function colorize(value: string, code: string, enabled: boolean): string {
+  return enabled ? `${code}${value}\u001B[0m` : value;
+}
+
+function shouldUseColor(env: Record<string, string | undefined>): boolean {
+  if (env.NO_COLOR) {
+    return false;
+  }
+  return env.FORCE_COLOR !== undefined || (env.TERM !== undefined && env.TERM !== "dumb");
+}
+
+function isAutonomousOrCi(env: Record<string, string | undefined>): boolean {
+  return env.CI === "true" || env.ARCHON_CI === "true" || env.ARCHON_AUTONOMOUS === "true";
+}
+
+async function runComplianceReport(args: string[], io: CliIo): Promise<number> {
+  const values = parseKeyValueArgs(args);
+  const fromRaw = values.get("from");
+  const toRaw = values.get("to");
+  if (!fromRaw || !toRaw) {
+    io.stderr("Usage: archon compliance report --from <iso> --to <iso> [--audit-db <path>] [--out-dir <dir>] [--generated-at <iso>]");
+    return 2;
+  }
+  const from = new Date(fromRaw);
+  const to = new Date(toRaw);
+  const generatedAt = values.get("generated-at") ? new Date(values.get("generated-at") as string) : new Date();
+  if (Number.isNaN(from.getTime()) || Number.isNaN(to.getTime()) || Number.isNaN(generatedAt.getTime())) {
+    io.stderr("--from, --to, and --generated-at must be valid ISO timestamps.");
+    return 2;
+  }
+  const auditDb = resolve(values.get("audit-db") ?? join(homedir(), ".archon", "audit.db"));
+  const outDir = resolve(values.get("out-dir") ?? process.cwd());
+  const auditStore = await SQLiteAuditStore.create(auditDb);
+  const report = await generateComplianceReport({ auditStore, from, to, generatedAt });
+  await mkdir(outDir, { recursive: true });
+  const baseName = `archon-compliance-${from.toISOString().slice(0, 10)}-${to.toISOString().slice(0, 10)}`;
+  const htmlPath = join(outDir, `${baseName}.html`);
+  const pdfPath = join(outDir, `${baseName}.pdf`);
+  await writeFile(htmlPath, report.html, "utf8");
+  await writeFile(pdfPath, report.pdfBytes);
+  io.stdout(`compliance-html: ${htmlPath}`);
+  io.stdout(`compliance-pdf: ${pdfPath}`);
+  return 0;
+}
+
+async function runChat(args: string[], io: CliIo, dependencies: CliDependencies): Promise<number> {
+  const values = parseKeyValueArgs(args);
+  const env = dependencies.env ?? process.env;
+  if (isAutonomousOrCi(env)) {
+    io.stderr("archon chat is disabled in CI/autonomous mode.");
+    return 2;
+  }
+
+  const gatewayEndpoint = values.get("gateway-endpoint") ?? env.ARCHON_GATEWAY_ENDPOINT;
+  const gatewayApiKey = values.get("gateway-api-key") ?? env.ARCHON_GATEWAY_API_KEY;
+  const model = values.get("model") ?? env.ARCHON_MODEL;
+  if (!dependencies.chatComplete && (!gatewayEndpoint || !gatewayApiKey || !model)) {
+    io.stderr("Usage: archon chat --gateway-endpoint <url> --gateway-api-key <key> --model <model>");
+    io.stderr("--gateway-endpoint and --gateway-api-key are required, and --model must identify the production model.");
+    return 2;
+  }
+
+  io.stdout(renderLaunchIntro({ color: shouldUseColor(env) }));
+  const input = dependencies.stdin ?? process.stdin;
+  const output = dependencies.stdout ?? process.stdout;
+  const readline = createInterface({ input, output, terminal: false });
+  const messages: LLMMessage[] = [
+    {
+      role: "system",
+      content:
+        "You are Archon CLI chat. Give concise engineering help. Do not claim actions were executed; write, integration, and admin actions remain policy and approval gated."
+    }
+  ];
+  const complete =
+    dependencies.chatComplete ??
+    (async (history: readonly LLMMessage[]): Promise<string> => {
+      const gateway = new ResilientGateway({
+        providers: [
+          {
+            name: "primary",
+            gateway: new LiteLLMGateway({ endpoint: gatewayEndpoint as string, apiKey: gatewayApiKey as string, ...(dependencies.fetch ? { fetch: dependencies.fetch } : {}) })
+          }
+        ]
+      });
+      let content = "";
+      for await (const chunk of gateway.complete(
+        { messages: [...history], model: model as string, maxTokens: 2048, temperature: 0.2 },
+        { provider: "openai_compatible", traceId: "archon-chat" }
+      )) {
+        if (chunk.type === "delta") {
+          content += chunk.content;
+        }
+      }
+      return content;
+    });
+
+  try {
+    output.write("archon> ");
+    for await (const line of readline) {
+      const text = line.trim();
+      if (text === "/exit" || text === "/quit") {
+        io.stdout("chat: closed");
+        return 0;
+      }
+      if (text.length === 0) {
+        output.write("archon> ");
+        continue;
+      }
+      messages.push({ role: "user", content: text });
+      const response = await complete(messages);
+      messages.push({ role: "assistant", content: response });
+      io.stdout(response);
+      output.write("archon> ");
+    }
+    return 0;
+  } finally {
+    readline.close();
   }
 }
 
@@ -378,10 +532,16 @@ async function runServerStart(args: string[], io: CliIo, dependencies: CliDepend
     return 2;
   }
   const host = values.get("host") ?? "127.0.0.1";
+  const env = dependencies.env ?? process.env;
+  const databaseUrl = env.DATABASE_URL;
   const auditDb = resolve(values.get("audit-db") ?? join(homedir(), ".archon", "audit.db"));
   const policyPath = values.get("policy");
 
-  const auditStore = await SQLiteAuditStore.create(auditDb);
+  const auditSelection = dependencies.createServerAuditStore
+    ? await dependencies.createServerAuditStore(databaseUrl, auditDb)
+    : await createServerAuditStore(databaseUrl, auditDb);
+  const auditStore = auditSelection.store;
+  const policyCache = await createPolicyCache(env.REDIS_URL);
   const policy = policyPath ? await loadPolicyFromFile(resolve(policyPath)) : undefined;
   const tls: ServerTlsOptions | undefined =
     tlsKey && tlsCert && tlsCa
@@ -392,7 +552,16 @@ async function runServerStart(args: string[], io: CliIo, dependencies: CliDepend
         }
       : undefined;
 
-  const app = buildServer({ auditStore, ...(policy ? { policy } : {}) }, tls ? { tls } : {});
+  const notificationSinks = buildNotificationSinks(env);
+  const app = buildServer(
+    {
+      auditStore,
+      ...(policy ? { policy } : {}),
+      ...(policyCache ? { policyCache } : {}),
+      ...(notificationSinks.length > 0 ? { approvalGate: new QueuedApprovalGate(undefined, undefined, notificationSinks) } : {})
+    },
+    tls ? { tls } : {}
+  );
   await app.listen({ port, host });
   const address = app.server.address();
   const boundPort = address && typeof address !== "string" ? address.port : port;
@@ -400,6 +569,7 @@ async function runServerStart(args: string[], io: CliIo, dependencies: CliDepend
   io.stdout("server: listening");
   io.stdout(`address: ${host}:${String(boundPort)}`);
   io.stdout(`tls: ${tls ? "mtls" : "disabled"}`);
+  io.stdout(`audit-store: ${auditSelection.kind}`);
 
   if (dependencies.onServerReady) {
     await dependencies.onServerReady(app);
@@ -417,6 +587,47 @@ async function runServerStart(args: string[], io: CliIo, dependencies: CliDepend
   process.on("SIGINT", shutdown);
   process.on("SIGTERM", shutdown);
   return 0;
+}
+
+export async function createPolicyCache(redisUrl: string | undefined): Promise<RedisPolicyCache | undefined> {
+  if (!redisUrl) {
+    return undefined;
+  }
+  const { createClient } = await import("redis");
+  const client = createClient({ url: redisUrl });
+  await client.connect();
+  const adapter: PolicyCacheClient = {
+    get: (key) => client.get(key),
+    set: (key, value, mode, seconds) => client.set(key, value, { [mode]: seconds })
+  };
+  return new RedisPolicyCache(adapter);
+}
+
+async function createServerAuditStore(databaseUrl: string | undefined, sqlitePath: string): Promise<{ kind: "sqlite" | "postgres"; store: SQLiteAuditStore | PostgresAuditStore }> {
+  if (!databaseUrl) {
+    return { kind: "sqlite", store: await SQLiteAuditStore.create(sqlitePath) };
+  }
+  if (databaseUrl.startsWith("pglite:")) {
+    throw new Error("pglite://memory is test-only and is not accepted by production server startup.");
+  }
+  const { Pool } = await import("pg");
+  return { kind: "postgres", store: await PostgresAuditStore.create(new Pool({ connectionString: databaseUrl })) };
+}
+
+export function buildNotificationSinks(env: Record<string, string | undefined>): Array<(approval: PendingApproval) => void | Promise<void>> {
+  const baseUrl = env.ARCHON_PUBLIC_URL;
+  const signingSecret = env.ARCHON_WEBHOOK_SIGNING_SECRET;
+  if (!baseUrl || !signingSecret) {
+    return [];
+  }
+  const sinks: Array<(approval: PendingApproval) => void | Promise<void>> = [];
+  if (env.SLACK_APPROVAL_WEBHOOK_URL) {
+    sinks.push(createWebhookNotificationSink({ baseUrl, signingSecret, channel: "slack", webhookUrl: env.SLACK_APPROVAL_WEBHOOK_URL }));
+  }
+  if (env.TEAMS_APPROVAL_WEBHOOK_URL) {
+    sinks.push(createWebhookNotificationSink({ baseUrl, signingSecret, channel: "teams", webhookUrl: env.TEAMS_APPROVAL_WEBHOOK_URL }));
+  }
+  return sinks;
 }
 
 interface LoginResponse {

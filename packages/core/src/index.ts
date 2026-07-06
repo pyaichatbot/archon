@@ -71,7 +71,10 @@ export type AuditEventType =
   | "mcp_server_connected"
   | "mcp_server_connection_refused"
   | "mcp_tool_imported"
-  | "mcp_tool_description_changed";
+  | "mcp_tool_description_changed"
+  | "key_rotation"
+  | "compliance_report_generated"
+  | "erasure_requested";
 
 export interface AuditEvent {
   id: string;

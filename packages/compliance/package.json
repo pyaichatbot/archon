@@ -1,0 +1,14 @@
+{
+  "name": "@archon/compliance",
+  "version": "0.1.0",
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "scripts": {
+    "build": "tsc -b"
+  },
+  "dependencies": {
+    "@archon/audit": "0.1.0",
+    "@archon/core": "0.1.0"
+  }
+}

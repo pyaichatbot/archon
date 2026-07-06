@@ -35,6 +35,7 @@ describe("PostgresAuditStore (W12-4)", () => {
     const events = await store.query({ sessionId: "sess_pg_1" });
     expect(events).toHaveLength(1);
     expect(events[0]?.payload).toEqual({ workdir: "/tmp/work" });
+    await expect(store.resolvePublicKeyForExport(event.keyId)).resolves.toMatch(/^[a-f0-9]+$/u);
   });
 
   it("chains seq/prevHash across appends and verifies ok", async () => {

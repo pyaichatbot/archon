@@ -5,6 +5,8 @@ import { fileURLToPath } from "node:url";
 import { Worker } from "node:worker_threads";
 import { load as loadYaml } from "js-yaml";
 import type { ExecutionRing } from "@archon/core";
+export type { PolicyCacheClient } from "./cache.js";
+export { RedisPolicyCache } from "./cache.js";
 
 export type PolicyEffect = "allow" | "deny" | "require_approval" | "require_human_loop";
 export type PolicySeverity = "info" | "low" | "medium" | "high" | "critical";

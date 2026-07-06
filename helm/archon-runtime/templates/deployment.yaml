@@ -1,0 +1,89 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: "{{ .Release.Name }}-archon-runtime"
+spec:
+  replicas: {{ .Values.replicaCount }}
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: archon-runtime
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: archon-runtime
+    spec:
+      securityContext:
+        runAsNonRoot: true
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: archon-runtime
+          image: "{{ .Values.image.repository }}:{{ .Values.image.tag }}"
+          imagePullPolicy: "{{ .Values.image.pullPolicy }}"
+          ports:
+            - containerPort: {{ .Values.service.port }}
+          env:
+            - name: ARCHON_FAIL_CLOSED
+              value: "{{ .Values.failClosed.enabled }}"
+            - name: ARCHON_POLICY_ENGINE
+              value: "{{ .Values.policy.engine }}"
+            - name: ARCHON_GATEWAY_ENDPOINT
+              value: "{{ .Values.gateway.endpoint }}"
+            - name: ARCHON_SIGNING_KEY_KMS_REF
+              value: "{{ .Values.signingKey.kmsRef }}"
+            - name: DATABASE_URL
+              valueFrom:
+                secretKeyRef:
+                  name: "{{ .Values.auditStore.postgresUrlSecretRef.name }}"
+                  key: "{{ .Values.auditStore.postgresUrlSecretRef.key }}"
+            - name: REDIS_URL
+              valueFrom:
+                secretKeyRef:
+                  name: "{{ .Values.redis.urlSecretRef.name }}"
+                  key: "{{ .Values.redis.urlSecretRef.key }}"
+            - name: ARCHON_APPROVAL_STORE_PATH
+              value: "{{ .Values.approvalStore.path }}"
+            - name: ARCHON_PUBLIC_URL
+              value: "{{ .Values.publicUrl }}"
+            - name: ARCHON_WEBHOOK_SIGNING_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: "{{ .Values.approvalNotifications.signingSecretRef.name }}"
+                  key: "{{ .Values.approvalNotifications.signingSecretRef.key }}"
+                  optional: true
+            - name: SLACK_APPROVAL_WEBHOOK_URL
+              valueFrom:
+                secretKeyRef:
+                  name: "{{ .Values.approvalNotifications.slackWebhookSecretRef.name }}"
+                  key: "{{ .Values.approvalNotifications.slackWebhookSecretRef.key }}"
+                  optional: true
+            - name: TEAMS_APPROVAL_WEBHOOK_URL
+              valueFrom:
+                secretKeyRef:
+                  name: "{{ .Values.approvalNotifications.teamsWebhookSecretRef.name }}"
+                  key: "{{ .Values.approvalNotifications.teamsWebhookSecretRef.key }}"
+                  optional: true
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: "{{ .Values.service.port }}"
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: "{{ .Values.service.port }}"
+            initialDelaySeconds: 10
+            periodSeconds: 20
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+            readOnlyRootFilesystem: true
+          volumeMounts:
+            - name: approval-store
+              mountPath: /var/lib/archon/approvals
+      volumes:
+        - name: approval-store
+          persistentVolumeClaim:
+            claimName: "{{ .Release.Name }}-archon-approval-store"

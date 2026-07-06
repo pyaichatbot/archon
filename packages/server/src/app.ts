@@ -1,7 +1,8 @@
 import type { AgentSessionRuntime, AuditStore, SessionConfig } from "@archon/core";
 import { InMemoryAgentSessionRuntime, SessionNotFoundError } from "@archon/core";
-import { createRoleGatedPolicyEvaluator, type AccessTokenClaims } from "@archon/identity";
-import { evaluatePolicy, type PolicyBundle, type PolicyEvaluationRequest } from "@archon/policy";
+import { renderReplayDocument } from "@archon/audit";
+import { createRoleGatedPolicyEvaluator, isRole, type AccessTokenClaims, type Role } from "@archon/identity";
+import { evaluatePolicy, type PolicyBundle, type PolicyEvaluationRequest, type RedisPolicyCache } from "@archon/policy";
 import { startCredentialSweep, type CredentialSweepHandle, type ScopedCredentialBroker, type StartCredentialSweepOptions } from "@archon/secrets";
 import fastify, { type FastifyInstance, type FastifyReply, type FastifyRequest } from "fastify";
 import { QueuedApprovalGate } from "./approvalGate.js";
@@ -24,6 +25,7 @@ export interface ServerDependencies {
   auth?: AuthDependencies;
   /** Scoped/minted integration credential broker (W14-4). When provided, credentials are revoked on session termination and swept for expiry on a timer. */
   credentialBroker?: ScopedCredentialBroker;
+  policyCache?: RedisPolicyCache;
 }
 
 export interface ServerOptions {
@@ -86,6 +88,18 @@ function authenticate(request: FastifyRequest, reply: FastifyReply, auth: AuthDe
     return { ok: false };
   }
   return { ok: true, claims: verified.claims };
+}
+
+const roleRank: Record<Role, number> = { readonly: 0, curator: 1, developer: 2, lead: 3, admin: 4 };
+
+function roleCanApprove(claimRole: string, requiredRole: string | undefined): boolean {
+  if (!requiredRole) {
+    return true;
+  }
+  if (!isRole(claimRole) || !isRole(requiredRole)) {
+    return false;
+  }
+  return roleRank[claimRole] >= roleRank[requiredRole];
 }
 
 /**
@@ -235,6 +249,16 @@ export function buildServer(deps: ServerDependencies, options: ServerOptions = {
     reply.send(policy);
   });
 
+  app.get("/api/v1/policy/cache/health", async (_request, reply) => {
+    if (!deps.policyCache) {
+      reply.code(503).send({ status: "disabled" });
+      return;
+    }
+    await deps.policyCache.setPolicyBundle("__archon_policy_cache_probe__", JSON.stringify({ ok: true }));
+    const probe = await deps.policyCache.getPolicyBundle("__archon_policy_cache_probe__");
+    reply.send({ status: probe ? "ok" : "unavailable" });
+  });
+
   app.post("/api/v1/policy/eval", (request, reply) => {
     const auth = authenticate(request, reply, deps.auth);
     if (!auth.ok) {
@@ -250,24 +274,85 @@ export function buildServer(deps: ServerDependencies, options: ServerOptions = {
     reply.send(roleGatedEvaluator.evaluate(request.body));
   });
 
-  app.get("/api/v1/approvals", (_request, reply) => {
-    reply.send(approvalGate.list());
+  app.get("/api/v1/approvals", (request, reply) => {
+    const auth = authenticate(request, reply, deps.auth);
+    if (!auth.ok) {
+      return;
+    }
+    reply.send(approvalGate.list().filter((approval) => roleCanApprove(auth.claims.role, approval.requiredRole)));
   });
 
-  app.post<{ Params: { actionId: string } }>("/api/v1/approvals/:actionId/decision", (request, reply) => {
+  app.get<{ Params: { actionId: string } }>("/api/v1/approvals/:actionId", (request, reply) => {
+    const auth = authenticate(request, reply, deps.auth);
+    if (!auth.ok) {
+      return;
+    }
+    const approval = approvalGate.get(request.params.actionId);
+    if (!approval || !roleCanApprove(auth.claims.role, approval.requiredRole)) {
+      reply.code(404).send({ error: "APPROVAL_NOT_FOUND" });
+      return;
+    }
+    reply.send(approval);
+  });
+
+  app.post<{ Params: { actionId: string } }>("/api/v1/approvals/:actionId/decision", async (request, reply) => {
+    const auth = authenticate(request, reply, deps.auth);
+    if (!auth.ok) {
+      return;
+    }
+    if (deps.auth && request.headers["x-archon-csrf"] !== "1") {
+      reply.code(403).send({ error: "CSRF_TOKEN_REQUIRED" });
+      return;
+    }
     const body = request.body;
     const decision = isRecord(body) && (body.decision === "approve" || body.decision === "reject") ? body.decision : undefined;
-    const approverId = isRecord(body) && typeof body.approverId === "string" ? body.approverId : undefined;
-    if (!decision || !approverId) {
+    const approverId = deps.auth ? auth.claims.sub : isRecord(body) && typeof body.approverId === "string" ? body.approverId : auth.claims.sub;
+    const shownDiffHash = isRecord(body) && typeof body.shownDiffHash === "string" ? body.shownDiffHash : undefined;
+    const reason = isRecord(body) && typeof body.reason === "string" ? body.reason : undefined;
+    if (!decision) {
       reply.code(400).send({ error: "INVALID_DECISION" });
       return;
     }
-    const decided = approvalGate.decide(request.params.actionId, decision, approverId);
+    const approval = approvalGate.get(request.params.actionId);
+    if (!approval || !roleCanApprove(auth.claims.role, approval.requiredRole)) {
+      reply.code(404).send({ error: "APPROVAL_NOT_FOUND" });
+      return;
+    }
+    if (deps.auth && shownDiffHash !== approval.diffHash) {
+      reply.code(409).send({ error: "DIFF_HASH_MISMATCH" });
+      return;
+    }
+    const decided = approvalGate.decide(request.params.actionId, decision, approverId, reason);
     if (!decided) {
       reply.code(404).send({ error: "APPROVAL_NOT_FOUND" });
       return;
     }
+    await deps.auditStore.append({
+      sessionId: approval.sessionId,
+      eventType: decision === "approve" ? "approval_granted" : "approval_rejected",
+      actorId: approverId,
+      payload: {
+        actionId: approval.actionId,
+        tool: approval.toolName,
+        diffHash: approval.diffHash,
+        policyDecisionId: approval.policyDecisionId,
+        ...(reason ? { reason } : {})
+      },
+      timestamp: new Date()
+    });
     reply.send({ actionId: request.params.actionId, decision });
+  });
+
+  app.get<{ Params: { sessionId: string } }>("/api/v1/replay/:sessionId", async (request, reply) => {
+    const events = await deps.auditStore.query({ sessionId: request.params.sessionId });
+    reply
+      .header("content-type", "text/html; charset=utf-8")
+      .header("content-security-policy", "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'")
+      .send(renderReplayDocument(events));
+  });
+
+  app.post("/api/v1/replay/:sessionId", (_request, reply) => {
+    reply.code(405).send({ error: "REPLAY_IS_READ_ONLY" });
   });
 
   return app;

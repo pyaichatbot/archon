@@ -164,4 +164,84 @@ rules:
     expect(exitCode).toBe(1);
     expect(output.join("\n")).toContain("POLICY_DENIED");
   });
+
+  test("/verify rejects malformed check entries", async () => {
+    const workdir = await mkdtemp(join(tmpdir(), "archon-cli-workflow-bad-check-"));
+    const auditDb = join(workdir, ".archon", "audit.db");
+    const output: string[] = [];
+    await runCli(["/plan", "--workdir", workdir, "--task", "Bad verify", "--discussion", "ready", "--audit-db", auditDb], {
+      stdout: (line) => output.push(line),
+      stderr: (line) => output.push(`ERR:${line}`)
+    });
+    const planId = output.find((line) => line.startsWith("plan: "))?.slice("plan: ".length);
+    if (!planId) {
+      throw new Error("plan id was not printed");
+    }
+
+    const exitCode = await runCli(
+      ["/verify", "--workdir", workdir, "--plan-id", planId, "--checks", "lint:maybe:bad-status", "--audit-db", auditDb],
+      { stdout: (line) => output.push(line), stderr: (line) => output.push(`ERR:${line}`) }
+    );
+
+    expect(exitCode).toBe(1);
+    expect(output.join("\n")).toContain("--checks entries must be name:pass|fail:output");
+  });
+
+  test("/verify records command stderr when an allowed verification command fails", async () => {
+    const workdir = await mkdtemp(join(tmpdir(), "archon-cli-workflow-failing-cmd-"));
+    const auditDb = join(workdir, ".archon", "audit.db");
+    const output: string[] = [];
+    await runCli(["/plan", "--workdir", workdir, "--task", "Failing command verify", "--discussion", "ready", "--audit-db", auditDb], {
+      stdout: (line) => output.push(line),
+      stderr: (line) => output.push(`ERR:${line}`)
+    });
+    const planId = output.find((line) => line.startsWith("plan: "))?.slice("plan: ".length);
+    if (!planId) {
+      throw new Error("plan id was not printed");
+    }
+    const policyPath = join(workdir, "policy.yaml");
+    await writeFile(
+      policyPath,
+      `
+version: 1
+rules:
+  - id: allow-execute
+    effect: allow
+    reason: execute phase allowed
+    match:
+      tools: [workflow_execute]
+  - id: allow-verification-command
+    effect: allow
+    reason: verification commands allowed
+    match:
+      tools: [verification_command]
+`,
+      "utf8"
+    );
+    await runCli(["/execute", "--workdir", workdir, "--plan-id", planId, "--policy", policyPath, "--audit-db", auditDb], {
+      stdout: (line) => output.push(line),
+      stderr: (line) => output.push(`ERR:${line}`)
+    });
+
+    const exitCode = await runCli(
+      [
+        "/verify",
+        "--workdir",
+        workdir,
+        "--plan-id",
+        planId,
+        "--commands",
+        "test=node -e 'throw new Error(\"expected failure\")'",
+        "--policy",
+        policyPath,
+        "--audit-db",
+        auditDb
+      ],
+      { stdout: (line) => output.push(line), stderr: (line) => output.push(`ERR:${line}`) }
+    );
+
+    expect(exitCode).toBe(1);
+    expect(output.join("\n")).toContain("expected failure");
+    expect(await readFile(join(workdir, ".archon", "verify", `${planId}.md`), "utf8")).toContain("expected failure");
+  });
 });

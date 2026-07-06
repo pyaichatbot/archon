@@ -1,0 +1,76 @@
+replicaCount: 3
+
+image:
+  repository: archon/archon-runtime
+  tag: "0.1.1"
+  pullPolicy: IfNotPresent
+
+service:
+  port: 8443
+
+autoscaling:
+  enabled: true
+  minReplicas: 3
+  maxReplicas: 12
+  targetCPUUtilizationPercentage: 70
+
+failClosed:
+  enabled: true
+
+policy:
+  engine: opa-wasm
+  bundleRef: "oci://registry.example.com/archon/policy-bundle:stable"
+
+auditStore:
+  postgresUrlSecretRef:
+    name: archon-postgres-url
+    key: url
+
+gateway:
+  endpoint: "https://litellm.example.com"
+
+auth:
+  issuer: "https://idp.example.com"
+  audience: "archon-runtime"
+
+signingKey:
+  kmsRef: "kms://aws-kms/us-east-1/alias/archon-signing"
+
+postgresql:
+  enabled: true
+  pgvector:
+    enabled: true
+    dimensions: 1536
+  pitr:
+    enabled: true
+    walArchive: true
+
+redis:
+  enabled: true
+  architecture: replication
+  urlSecretRef:
+    name: archon-redis-url
+    key: url
+
+publicUrl: "https://archon.example.com"
+
+approvalNotifications:
+  signingSecretRef:
+    name: archon-approval-webhook-signing
+    key: secret
+  slackWebhookSecretRef:
+    name: archon-slack-approval-webhook
+    key: url
+  teamsWebhookSecretRef:
+    name: archon-teams-approval-webhook
+    key: url
+
+approvalStore:
+  path: /var/lib/archon/approvals/approvals.json
+  storageClassName: ""
+  size: 1Gi
+
+disasterRecovery:
+  rpoMinutes: 5
+  rtoMinutes: 30
+  transparencyLogReplication: true

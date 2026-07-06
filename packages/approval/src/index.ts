@@ -22,6 +22,7 @@ export interface ApprovalRequestInput {
   diff: string;
   policyDecisionId: string;
   timeoutMillis?: number;
+  requiredRole?: string;
 }
 
 export interface ApprovalResult {
@@ -32,6 +33,7 @@ export interface ApprovalResult {
   diffHash: string;
   policyDecisionId: string;
   latencyMillis: number;
+  reason?: string;
 }
 
 export interface ApprovalGatePort {

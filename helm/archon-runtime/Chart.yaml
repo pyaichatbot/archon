@@ -1,0 +1,15 @@
+apiVersion: v2
+name: archon-runtime
+description: Archon governed agent runtime
+type: application
+version: 0.1.0
+appVersion: 0.1.1
+dependencies:
+  - name: postgresql
+    version: "15.x.x"
+    repository: "oci://registry-1.docker.io/bitnamicharts"
+    condition: postgresql.enabled
+  - name: redis
+    version: "20.x.x"
+    repository: "oci://registry-1.docker.io/bitnamicharts"
+    condition: redis.enabled

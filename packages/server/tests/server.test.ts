@@ -3,7 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { SQLiteAuditStore } from "@archon/audit";
 import type { AuditStore } from "@archon/core";
-import type { PolicyBundle } from "@archon/policy";
+import { RedisPolicyCache, type PolicyBundle, type PolicyCacheClient } from "@archon/policy";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { buildServer, QueuedApprovalGate, SessionEventBus } from "../src/index.js";
 
@@ -61,6 +61,38 @@ describe("@archon/server REST API (W12-1)", () => {
     expect(doc.paths["/api/v1/audit"]).toBeDefined();
     expect(doc.paths["/api/v1/approvals"]).toBeDefined();
     expect(doc.paths["/api/v1/policy/eval"]).toBeDefined();
+    await app.close();
+  });
+
+  it("reports Redis policy cache health when a cache is configured (W16-3)", async () => {
+    const values = new Map<string, string>();
+    const client: PolicyCacheClient = {
+      get: async (key) => {
+        await Promise.resolve();
+        return values.get(key) ?? null;
+      },
+      set: async (key, value) => {
+        await Promise.resolve();
+        values.set(key, value);
+        return "OK";
+      }
+    };
+    const app = buildServer({ auditStore, policyCache: new RedisPolicyCache(client, 60) });
+
+    const response = await app.inject({ method: "GET", url: "/api/v1/policy/cache/health" });
+
+    expect(response.statusCode).toBe(200);
+    expect(response.json()).toEqual({ status: "ok" });
+    await app.close();
+  });
+
+  it("fails closed on policy cache health when Redis cache is not configured (W16-3)", async () => {
+    const app = buildServer({ auditStore });
+
+    const response = await app.inject({ method: "GET", url: "/api/v1/policy/cache/health" });
+
+    expect(response.statusCode).toBe(503);
+    expect(response.json()).toEqual({ status: "disabled" });
     await app.close();
   });
 

@@ -10,6 +10,7 @@
   "references": [
     { "path": "../approval" },
     { "path": "../audit" },
+    { "path": "../compliance" },
     { "path": "../core" },
     { "path": "../gateway" },
     { "path": "../identity" },
